@@ -134,17 +134,27 @@ export function jsonWithin(value, maxLen) {
     const out = Object.create(null);
     const has = function (k) { return Object.prototype.hasOwnProperty.call(out, k); };
     let shrunk = false;
+    // 递增维护已用字节数，避免旧实现「每加一键就复制整个 out 再 stringify 试探」的
+    // O(n²) 序列化（22,000 键的 374 KB 请求实测耗时 52s，可烧穿 isolate CPU）。
+    let used = 2;      // 外层花括号 {}
+    let count = 0;
     keys.forEach(function (k) {
       let v = value[k];
       let vs;
       try { vs = JSON.stringify(v); } catch (e) { shrunk = true; return; }
-      if (vs !== undefined && vs.length > perKey) {
+      if (vs === undefined) { out[k] = v; return; }   // JSON.stringify 会忽略该键，不占预算
+      if (vs.length > perKey) {
         v = shrinkStrings(v, perKey);
         shrunk = true;
+        try { vs = JSON.stringify(v); } catch (e) { shrunk = true; return; }
+        if (vs === undefined) { v = null; vs = 'null'; }
       }
-      const probe = Object.assign(Object.create(null), out); probe[k] = v;
-      if (JSON.stringify(probe).length > maxLen) { shrunk = true; return; } // 放不下则丢弃整键
+      // "key":value 的精确字节数 + 非首键的逗号
+      const add = JSON.stringify(k).length + 1 + vs.length + (count ? 1 : 0);
+      if (used + add > maxLen) { shrunk = true; return; } // 放不下则丢弃整键
       out[k] = v;
+      used += add;
+      count++;
     });
     if (shrunk || keys.some(function (k) { return !has(k); })) out._truncated = true;
     let s = JSON.stringify(out);

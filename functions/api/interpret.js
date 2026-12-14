@@ -19,9 +19,9 @@
  *   GPT_MODELS        GPT 可用模型清单（逗号分隔），默认 gpt-6-luna,gpt-6-sol,gpt-6-astra；别名 OPENAI_MODELS
  *   兼容回退：LLM_API_KEY / LLM_BASE_URL（旧单模型配置）
  *   ACCESS_CODE       选填，设置后页面需输入访问口令（生产曾于 2026-09-28 启用，同日撤销，当前未设置）
- *   RATE_LIMIT_PER_MIN 选填，按访客 IP 的每分钟请求上限（**未设置则不限流**）。
- *                      仅本 isolate 内计数，属「降低」而非「根治」。
- *                      **生产当前未设 → 实际不限流**（2026-09-28 曾设 =20，同日按用户要求撤销）。
+ *   RATE_LIMIT_PER_MIN 选填，按访客 IP 的每分钟请求上限。**未设置时默认开启**
+ *                      （interpret 20 次/分、vote 6 次/分），仅显式设为 "0" 才关闭；
+ *                      计数落 D1 rate_hits 表跨实例共享（无 D1 时退回内存计数）。
  *   LLM_TIMEOUT_MS    选填，上游大模型请求的**总**硬超时（毫秒），默认 300000（5 分钟）。
  *                      覆盖「建立连接 + 读完整个流」，防止上游挂起（不返回也不断开）时请求悬置。
  *                      注意它**不是**首字节约束：首字节由 LLM_FIRST_BYTE_MS 单独管。
@@ -359,13 +359,15 @@ export async function onRequestPost(context) {
   // 而 handler 返回后「游离 Promise」上的 fetch 会被运行时取消（见 slowSession 注释）。
   const waitUntil = typeof context.waitUntil === 'function' ? context.waitUntil.bind(context) : null;
 
-  if (await isRateLimited(request, env)) return rateLimited();
-
   // 写路径守卫：Content-Type 必须是 JSON、Origin（若带）必须同源。
   // 缺了这道闸，任意网页都能用 <form> 或 fetch(text/plain) 借访客 IP 打本端点——
   // 无口令时这是纯粹的额度消耗，有口令时还能顺走浏览器里的 X-Access-Code。
+  // 守卫是纯头部判断、零 I/O，必须放在限流之前：跨站 / 非 JSON 请求在计数前即被拒，
+  // 否则任意网页都能借访客 IP 消耗配额并放大 rate_hits 的 D1 写入。
   const badWrite = writeGuard(request, env);
   if (badWrite) return badWrite;
+
+  if (await isRateLimited(request, env)) return rateLimited();
 
   // 口令闸走 _lib.js 的共享实现：常量时间比较 + 同 IP 失败计数（20 次/10 分钟 → 429）。
   // 旧版此处只有 safeEqual，没有计数——一旦单独启用 ACCESS_CODE（且未设限流），
@@ -457,7 +459,7 @@ export async function onRequestPost(context) {
          而加的临时手段，并非按「这个模型适合什么」来定的。
      现在把「思考档 / 正文预算 / 成文约束」三件事按模型分开，env 可逐项覆盖：
        GEMINI_THINKING_LEVEL   默认 low（low/medium/high；xhigh 仅 4 Hydrogen）
-       DEEPSEEK_MAX_TOKENS     默认 8192（旧版不传，交给上游默认值）
+       DEEPSEEK_MAX_TOKENS     默认 32768（旧版不传，交给上游默认值）
        DEEPSEEK_TAME           '0' 可关掉「直接成文」追加段 */
   function modelPolicy(modelId, google) {
     if (google) {
@@ -594,7 +596,7 @@ export async function onRequestPost(context) {
     }
     // 统一走流式（服务端拼接完整文本后返回），避免中转站网关的 60s 整响应硬超时
     const payload = { model: modelId, messages: outMessages, stream: true };
-    // 正文预算：全局 LLM_MAX_TOKENS 优先，其次按模型的 policy（deepseek 默认 8192）。
+    // 正文预算：全局 LLM_MAX_TOKENS 优先，其次按模型的 policy（deepseek 默认 32768）。
     const oaMax = maxTokens > 0 ? maxTokens : (policy.maxTokens || 0);
     if (oaMax > 0) payload.max_tokens = oaMax;
     if (/^(gpt-5|o[134])/.test(modelId)) {
@@ -769,7 +771,9 @@ export async function onRequestPost(context) {
     if (isGoogle) {
       const cand = data.candidates && data.candidates[0];
       const parts = cand && cand.content && cand.content.parts;
-      reply = parts ? parts.map(function (p) { return p.text || ''; }).join('') : '';
+      // 与 SSE 路径同口径：thought 片段是思考草稿，绝不拼进正文（2026-10-13 事故链）。
+      reply = parts ? parts.filter(function (p) { return !(p && p.thought); })
+        .map(function (p) { return (p && p.text) || ''; }).join('') : '';
     } else {
       const choice = data.choices && data.choices[0];
       reply = choice && choice.message ? (choice.message.content || '') : '';
@@ -865,7 +869,10 @@ export async function onRequestPost(context) {
   async function pipeUpstreamSSE(upstream, w, enc, diag, opts) {
     const reader = upstream.body.getReader();
     const dec = new TextDecoder();
-    let buf = '', outLen = 0, cut = null, reasBuf = '';
+    let buf = '', outLen = 0, contentLen = 0, cut = null, reasBuf = '';
+    // outLen 计入「发给客户端的总字符数」（含补回的前缀帧，用于体积上限与日志）；
+    // contentLen 只累计模型真正产出的正文（不含前缀），所有「零正文 / 短正文」
+    // 守卫一律以它为准——否则补回前缀的 7 个字会把 outLen 抬离 0，使所有守卫失效。
     /* 重发轮（opts.retried）只用于「首轮零正文」的补救，两处行为要跟着变：
        · suppressR：不再把思考片段下发给客户端。第一轮已经推过一遍「已输出 N 字」，
          第二轮再推会让用户看到计数翻倍、却始终没有正文；
@@ -1064,6 +1071,7 @@ export async function onRequestPost(context) {
           } catch (e) { /* 忽略无法解析的分片 */ }
           if (chunk) {
             outLen += chunk.length;
+            contentLen += chunk.length;
             // 守卫②：正文总长上限，防上游不限流数据打爆 isolate 内存
             if (outLen > SSE_MAX_REPLY) {
               cut = 'REPLY_OVERFLOW';
@@ -1085,7 +1093,7 @@ export async function onRequestPost(context) {
            而 ctrl 尚未 abort（看门狗只 cancel 了 reader），重发是安全的。
          重发成功后递归进同一个 writer 继续写，客户端只看到「思考了一段，然后正文来了」。 */
       if (!cut && !clientGone && !timedOut && !firstByteTimedOut && !diag && !retried &&
-          outLen === 0 && provider === 'deepseek' && PREFIX_MODE !== 'off' && !USE_PREFIX_FIRST &&
+          contentLen === 0 && provider === 'deepseek' && PREFIX_MODE !== 'off' && !USE_PREFIX_FIRST &&
           String(env.DEEPSEEK_RETRY || '1') !== '0') {
         const next = await retryStream();
         if (next) {
@@ -1112,7 +1120,7 @@ export async function onRequestPost(context) {
       // 兜底补发：全程只有 reasoning_content、没有任何 content（个别中转/模型
       // 把最终答案也放进思考字段）时，流末一次性补发，避免客户端按「空响应」
       // 重试或报 EMPTY。走到这里只可能是 r.done 正常收流。
-      if (!cut && outLen === 0 && reasBuf) {
+      if (!cut && contentLen === 0 && reasBuf) {
         draftOnly = true;
         try {
           // draft:true —— 这一段的身份是**思考草稿**，不是断语。2026-10-28：
@@ -1121,6 +1129,7 @@ export async function onRequestPost(context) {
           if (!diag) await w.write(enc.encode('data: ' + JSON.stringify({ t: reasBuf, draft: true }) + '\n\n'));
           // 补发的是**思考草稿**，也必须计入正文长度与尾部快照。
           outLen += reasBuf.length;
+          contentLen += reasBuf.length;
           tail = reasBuf.slice(-600);
         } catch (e) { /* 客户端已断开则忽略 */ }
       }
@@ -1128,7 +1137,7 @@ export async function onRequestPost(context) {
       // 客户端只看到「流结束、一个字没有」，判为空响应后静默重试 —— AI Gateway
       // 日志里那串 1s 请求就是这么来的（指数退避打满 180s、18 次），用户侧
       // 全程只看到「推卦中…」。现在给它一个明确的终止事件，前端能立刻换模型。
-      if (!cut && outLen === 0) {
+      if (!cut && contentLen === 0) {
         await writeErr('EMPTY_UPSTREAM', '上游整条流未返回任何内容（finish=' + (finish === null ? 'none' : finish) + '）');
       }
       // 草稿补发必须自报身份：前端会提示「这是草稿」并改用残篇补发再要一篇正式稿。
@@ -1155,7 +1164,7 @@ export async function onRequestPost(context) {
          finishReason。旧版只在 finish 有值时才判「非正常收尾」，于是 finish === null
          被当成完美完篇 —— 实测正是「正文写到『用神』一行、后面没了、一条告警都没有」
          的成因：流在传输层自然结束，模型既没停也没报错。 */
-      if (!cut && finish === null && outLen > 30) {
+      if (!cut && finish === null && contentLen > 30) {
         try {
           await w.write(enc.encode('data: ' + JSON.stringify({
             warn: 'MODEL_NO_FINISH',
@@ -1168,7 +1177,7 @@ export async function onRequestPost(context) {
       // 注：**不**把「用神：」一并纳入判定——模型在正文明细里常写「用神父母巳火二爻发动」
       // 而不带冒号，硬测会把这个正常完篇判成残篇（test-functions「不告警反向对照」即此形）。
       // 断在「用神」行之后的残篇由上面的 MODEL_NO_FINISH 捕获。
-      if (!cut && history.length === 0 && outLen > 30 && !/结[论局]\s*[：:]/.test(tail)) {
+      if (!cut && history.length === 0 && contentLen > 30 && !/结[论局]\s*[：:]/.test(tail)) {
         try {
           await w.write(enc.encode('data: ' + JSON.stringify({
             warn: 'INCOMPLETE_STRUCTURE',
@@ -1185,7 +1194,7 @@ export async function onRequestPost(context) {
           chars: outLen,
           thought: thoughtLen,
           cut: cut || null,
-          empty: outLen === 0,
+          empty: contentLen === 0,
           draft: draftOnly,
           retry: retried,
           first: history.length === 0,
@@ -1200,7 +1209,7 @@ export async function onRequestPost(context) {
         try {
           await w.write(enc.encode('data: ' + JSON.stringify({
             diag: {
-              chars: outLen,            // 服务端收到的**正文**字数
+              chars: contentLen,        // 服务端收到的**正文**字数（不含补回的前缀）
               thought: thoughtLen,      // 思考片段字数（独立计数，不含草稿兜底）
               finish: finish === null ? null : String(finish),
               cut: cut || null,

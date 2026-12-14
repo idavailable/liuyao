@@ -68,13 +68,15 @@ const WRITE_METHODS = { POST: 1, PUT: 1, PATCH: 1 };
 export function writeGuard(request, env) {
   const origin = request.headers.get('origin');
   if (origin) {
-    let host = '';
-    try { host = new URL(origin).host; } catch (e) { host = ''; }   // 'null'（沙箱 iframe）也会落到这里
-    const selfHost = new URL(request.url).host;
+    // 比较完整 origin（协议 + 主机 + 端口），不能只比 host：
+    // 只比 host 会让 http://same.example 通过 https://same.example 的白名单校验。
+    let normOrigin = '';
+    try { normOrigin = new URL(origin).origin; } catch (e) { normOrigin = ''; }   // 'null'（沙箱 iframe）也会落到这里
+    const selfOrigin = new URL(request.url).origin;
     const allowed = String((env && env.ALLOWED_ORIGINS) || '').split(',')
       .map(function (s) { return s.trim(); }).filter(Boolean);
-    const ok = !!host && (host === selfHost || allowed.some(function (a) {
-      try { return new URL(a).host === host; } catch (e) { return a === origin; }
+    const ok = !!normOrigin && (normOrigin === selfOrigin || allowed.some(function (a) {
+      try { return new URL(a).origin === normOrigin; } catch (e) { return a === origin; }
     }));
     if (!ok) {
       return json({ error: 'CROSS_ORIGIN_DENIED', message: '跨站请求已被拒绝' }, 403);
@@ -455,7 +457,7 @@ export function customKeyEnv(id) { return id.toUpperCase().replace(/[^A-Z0-9]/g,
 export function modelWhitelist(env) {
   const wl = {
     gemini: BUILTIN_MODELS.filter(function (m) { return m.key === 'GEMINI_API_KEY'; }).map(function (m) { return m.id; }),
-    // deepseek-flash 现指向 V4.1-Flash-1017（官方原地替换快照，模型名不变）。
+    // deepseek-flash 现指向 V4.1-Flash-1214（2026-12-14 官方原地替换快照，模型名不变）。
     // 旧版另挂的 DeepSeek 深推理型号自 2026-09-14 起已被官方重定向到 Flash 并按其费率计费，
     // 继续留在清单里会让用户误以为在跑该型号，故已从白名单移除。
     deepseek: BUILTIN_MODELS.filter(function (m) { return m.key === 'DEEPSEEK_API_KEY'; }).map(function (m) { return m.id; }),

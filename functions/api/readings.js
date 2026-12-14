@@ -14,6 +14,8 @@ import { requireCode as requireCodeGate, ID_RE,
 // cast_id 白名单与 records.js 共用 _lib.js 导出的同一份 ID_RE（P2-API-7，2026-11-03）：
 // 旧版两文件各存一份物理拷贝，违背「单一事实源」纪律，任一侧漏改即漂移。
 const TASK_LIMIT = 50;
+// 与 records.js 的 PAGE_MAX_OFFSET 对齐：offset 过大时 D1 需扫描并丢弃前面所有行。
+const TASK_MAX_OFFSET = 100000;
 
 async function requireCode(request, env, message) {
   return requireCodeGate(request, env.LIB_CODE || env.ACCESS_CODE, message);
@@ -35,7 +37,7 @@ export async function onRequestGet(context) {
   const qLimit = parseInt(url.searchParams.get('limit') || '', 10);
   const qOffset = parseInt(url.searchParams.get('offset') || '', 10);
   const limit = (qLimit > 0) ? Math.min(qLimit, TASK_LIMIT) : TASK_LIMIT;
-  const offset = (qOffset > 0) ? qOffset : 0;
+  const offset = (qOffset > 0) ? Math.min(qOffset, TASK_MAX_OFFSET) : 0;
   const { results } = await env.LIUYAO_DB.prepare(
     'SELECT r.id, r.cast_id, r.due_at, r.note, c.question, c.hex ' +
     'FROM readings r LEFT JOIN casts c ON c.id = r.cast_id ' +

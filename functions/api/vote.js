@@ -249,15 +249,15 @@ function runOne(env, m, state, ask) {
 
 export async function onRequestPost(context) {
   const { request, env } = context;
-  // 先限流再碰 AI 绑定：本端点是三个模型一次打满，是全站最贵的接口。
-  // 限流放在最前，连未绑定 AI 的部署也不会被白刷。
+  // 跨站/非 JSON 写入直接拒：没有这道闸，任意网页可用简单请求借访客 IP 烧额度。
+  // 纯头部判断、零 I/O，必须放在限流之前——否则被拒请求仍会消耗配额并写 rate_hits。
+  const badWrite = writeGuard(request, env);
+  if (badWrite) return badWrite;
+  // 限流在守卫之后、且在碰 AI 绑定之前：本端点是三个模型一次打满，是全站最贵的接口。
   if (await rateLimit(request, env, 'vote', VOTE_RATE_LIMIT)) return rateLimited();
   if (!env || !env.AI) {
     return json({ error: 'NO_AI_BINDING', message: '未绑定 Workers AI（wrangler.toml 加 [ai] binding = "AI"，或在 Pages 设置里添加 AI 绑定）' }, 503);
   }
-  // 跨站/非 JSON 写入直接拒：没有这道闸，任意网页可用简单请求借访客 IP 烧额度。
-  const badWrite = writeGuard(request, env);
-  if (badWrite) return badWrite;
   // 口令闸：与 interpret/records 同源（_lib.js requireCode）。vote 虽走 Workers AI 免费额度，
   // 但 README 承诺「所有接口都需口令」，故设 ACCESS_CODE 后此处同样拦截（审计 P1-2）。
   const denied = await requireCodeGate(request, env.ACCESS_CODE, '需要访问口令');

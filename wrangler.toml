@@ -52,7 +52,7 @@ binding = "AI"
 # 变更理由：2026-09-28 曾按「不限流」撤销，但 2026-11 复核确认 /api/interpret 无口令、
 # 无来源校验、无体积上限兜底，/api/vote 一次请求即烧 3 次 Workers AI（10k neurons/日
 # ≈ 500 轮）——一条 curl 循环就能把当日额度清空，站点 AI 功能整体不可用。
-# 仍属「削减」而非「根治」：计数在单个 isolate 内存中，跨 isolate 不共享。
+# 计数落 D1 rate_hits 表跨 isolate 共享（无 D1 时退回内存计数），仍建议在 CF 后台配 Rate Limiting 规则兜底。
 # 真正的全局限流须在 CF 后台配 Rate Limiting 规则（见 docs/DEPLOY-SECURITY.md）。
 # RATE_LIMIT_PER_MIN = "20"
 

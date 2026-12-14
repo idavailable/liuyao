@@ -75,6 +75,14 @@ eq('正常长度原样序列化', jsonWithin(normal, 100000), JSON.stringify(nor
 eq('空数组', jsonWithin([], 4000), '[]');
 eq('undefined → null', jsonWithin(undefined, 4000), 'null');
 eq('不可序列化对象 → null（不抛）', jsonWithin({ x: 1n }, 4000), 'null');
+// 大对象（数千键）必须仍合法、不超限（旧实现每加一键复制整个 out，O(n²) 实测 22k 键 52s）
+const manyKeys = {};
+for (let i = 0; i < 3000; i++) manyKeys['k' + i] = 'v' + i;
+const sMany = jsonWithin(manyKeys, 100000);
+eq('大对象 jsonWithin 合法且不超限', parses(sMany) && sMany.length <= 100000, true);
+const sManyCut = jsonWithin(manyKeys, 20000);
+eq('大对象 jsonWithin 超预算时截断且合法不超限',
+  parses(sManyCut) && sManyCut.length <= 20000 && JSON.parse(sManyCut)._truncated === true, true);
 
 // ---------- #13 常量时间口令比较 ----------
 eq('同口令为真', await safeEqual('s3cret', 's3cret'), true);
@@ -1354,6 +1362,15 @@ const rRgPage = await rdGet({ 'X-Access-Code': 'k' }, { LIUYAO_DB: dbRgPage, LIB
 eq('readings 分页参数透传 limit/offset', dbRgPage.state.bound[0].slice(1), [50, 0]);
 const jRgPage = await rRgPage.json();
 eq('readings 响应回显 limit/offset', [jRgPage.limit, jRgPage.offset], [50, 0]);
+// offset 上限对齐 records.js（PAGE_MAX_OFFSET=100000），防大 offset 扫表
+const dbRgOff = mkDb();
+dbRgOff.state.rows = [];
+const rRgOff = await readingsGet({
+  request: new Request('https://x/api/readings?offset=999999', { headers: { 'X-Access-Code': 'k' } }),
+  env: { LIUYAO_DB: dbRgOff, LIB_CODE: 'k' }
+});
+const jRgOff = await rRgOff.json();
+eq('readings offset 超上限夹紧到 100000', [dbRgOff.state.bound[0][2], jRgOff.offset], [100000, 100000]);
 eq('到期任务下发 question/hex 供辨认', rRgBody.tasks[0].question === '测事' && rRgBody.tasks[0].hex === '乾为天', true);
 
 // ⑤ /api/readings POST dismissed：口令、白名单、pending 限定
@@ -1562,6 +1579,15 @@ const evGemThink = await readSSEEvents(await postGem('gemini-4-hydrogen'));
 eq('gemini thought 片段走 r 通道', evGemThink.filter(function (e) { return e.r; }).map(function (e) { return e.r; }).join(''), ' Gemini 草稿');
 eq('gemini thought 片段不进正文', sseText(evGemThink), ' Gemini 正文');
 
+// ⑦b 兼容路径：上游忽略 stream 参数、回整段 JSON 时，thought 片段同样不得拼进正文
+globalThis.fetch = function () {
+  return Promise.resolve(new Response(JSON.stringify({
+    candidates: [{ content: { parts: [{ text: ' Gemini 草稿', thought: true }, { text: ' Gemini 正文' }] }, finishReason: 'STOP' }]
+  }), { status: 200, headers: { 'content-type': 'application/json' } }));
+};
+const rGemJsonThought = await postGem('gemini-4-hydrogen');
+eq('gemini 非流式 JSON 过滤 thought 片段', (await rGemJsonThought.json()).reply, ' Gemini 正文');
+
 // ⑧ 慢路径必须登记 waitUntil（2026-10-27 二次修，线上 499 的真凶）。
 // 慢路径是「先返回响应、再等上游落地」：handler 一返回，运行时就会取消挂在
 // 游离 Promise 上的 fetch —— 网关侧表现为 499 + dur≈FAST_HEADER_MS，
@@ -1741,6 +1767,38 @@ eq('M25 导出的 SYSTEM_PROMPT 常量本身未被污染（app.js 副本契约�
     evs.some(function (e) { return typeof e.r === 'string' && e.r.indexOf('第二轮仍在想') >= 0; }), false);
   eq('M27 重发成功 → 不误报 DRAFT_ONLY',
     evs.some(function (e) { return e.warn === 'DRAFT_ONLY'; }), false);
+
+  // 回归（P1-1）：重发轮补回前缀后 outLen 恒 ≥7；若守卫仍看 outLen，
+  // 第二轮仍零正文时既不补发草稿也不告警，日志还报 empty:false。
+  calls.length = 0; round = 0;
+  globalThis.fetch = function (url, opt) {
+    calls.push({ url: String(url), body: opt && opt.body ? JSON.parse(opt.body) : null });
+    round++;
+    return Promise.resolve(sseOf([
+      { choices: [{ delta: { reasoning_content: '想想想' + round }, finish_reason: 'stop' }] }
+    ]));
+  };
+  const evsZero2 = await readSSEEvents(await postModel('deepseek', 'deepseek-flash'));
+  eq('P1-1 重发轮零正文 → 补发草稿并标 draft',
+    evsZero2.some(function (e) { return e.draft === true && typeof e.t === 'string'; }), true);
+  eq('P1-1 重发轮零正文 → 下发 DRAFT_ONLY 告警',
+    evsZero2.some(function (e) { return e.warn === 'DRAFT_ONLY'; }), true);
+  eq('P1-1 重发轮零正文 → 不误报 EMPTY_UPSTREAM',
+    evsZero2.some(function (e) { return e.error === 'EMPTY_UPSTREAM'; }), false);
+  eq('P1-1 重发轮零正文 → 前缀标题仍下发',
+    (evsZero2.filter(function (e) { return typeof e.t === 'string'; })[0] || {}).t, '一、卦象要点\n');
+
+  // 重发轮完全空流（连思考也没有）→ 必须显式 EMPTY_UPSTREAM，不能静默收尾
+  calls.length = 0; round = 0;
+  globalThis.fetch = function (url, opt) {
+    calls.push({ url: String(url), body: opt && opt.body ? JSON.parse(opt.body) : null });
+    round++;
+    return Promise.resolve(sseOf([{ choices: [{ delta: {}, finish_reason: 'stop' }] }]));
+  };
+  const evsZero2Empty = await readSSEEvents(await postModel('deepseek', 'deepseek-flash'));
+  eq('P1-1 重发轮空流 → 显式 EMPTY_UPSTREAM',
+    evsZero2Empty.some(function (e) { return e.error === 'EMPTY_UPSTREAM'; }), true);
+  eq('P1-1 重发轮空流 → 确实重发了一次', calls.length, 2);
 
   // 中转站只代理 /v1：/beta 404 → 退回普通重发（不带前缀），仍有正文
   calls.length = 0; round = 0;
@@ -1974,6 +2032,14 @@ eq('ALLOWED_ORIGINS 白名单放行',
     env: Object.assign({ ALLOWED_ORIGINS: 'https://app.example' }, ENV_GPT)
   })).status, 400);
 eq('Origin 为 null（沙箱 iframe）→ 403', (await interpretPost({ request: mkOrigin('null'), env: ENV_GPT })).status, 403);
+// 协议必须参与比较：仅比 host 会让降级协议（http）通过 https 白名单
+eq('ALLOWED_ORIGINS 协议不一致（http vs https）→ 403',
+  (await interpretPost({
+    request: mkOrigin('http://app.example'),
+    env: Object.assign({ ALLOWED_ORIGINS: 'https://app.example' }, ENV_GPT)
+  })).status, 403);
+eq('同源但协议不一致（http 页面打 https 接口）→ 403',
+  (await interpretPost({ request: mkOrigin('http://x'), env: ENV_GPT })).status, 403);
 
 // ③ 无 Content-Length 的超大流式 body → 413（旧的 Content-Length 闸门在这里完全失效）
 const bigStream = new ReadableStream({
@@ -1998,6 +2064,21 @@ for (let i = 0; i < 22; i++) {
 eq('默认 20 次/分：前 20 放行、后 2 拒绝', rlDefault.filter(Boolean).length, 2);
 eq('显式 RATE_LIMIT_PER_MIN=0 关闭限流',
   await isRateLimited(new Request('https://x/', { headers: { 'CF-Connecting-IP': '203.0.113.78' } }), { RATE_LIMIT_PER_MIN: '0' }), false);
+// 跨站请求在限流前被 writeGuard 拒掉（403），不得消耗访客 IP 的配额（P2-1）
+const ipCross = '203.0.113.91';
+for (let i = 0; i < 25; i++) {
+  const rr = await interpretPost({
+    request: new Request('https://x/api/interpret', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', origin: 'https://evil.example', 'CF-Connecting-IP': ipCross },
+      body: '{}'
+    }),
+    env: ENV_GPT
+  });
+  if (rr.status !== 403) { eq('跨站请求应被 403 拒绝', rr.status, 403); break; }
+}
+eq('跨站被拒请求不消耗限流配额',
+  await isRateLimited(new Request('https://x/', { headers: { 'CF-Connecting-IP': ipCross } }), {}), false);
 
 // ④b D1 路径：有 LIUYAO_DB 时计数落库（线上 isolate 几乎不复用，内存计数等于没有）
 const mkRateDb = function () {
