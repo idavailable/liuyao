@@ -1037,7 +1037,11 @@
      27–75s，1059–1552 字，全部带「结论：」「应期：」，零告警）。失败不是它的问题，
      是那份 3004 字审计清单把它的思考预算烧光了——详见 functions/api/interpret.js M26。
      默认配置该选「今天真能出稿」的那个，而不是「历史上曾经最好」的那个。 */
-  const DEFAULT_MODELS = ['deepseek-flash', 'gemini-3.8-flash'];
+  /* 2026-12-15：第二默认模型由 3.8 Flash 换成 4 Hydrogen。
+     当日线上实测 gemini-3.8-flash 首字节 80s 无响应（挂死），而 4 Hydrogen 正常
+     （首字节 ~2s、15s 完篇）。默认配置应该选「今天真的能用」的；3.8 仍在芯片清单里，
+     用户可手动勾选，且服务端/前端都已加超时自动切换备选模型兜底。 */
+  const DEFAULT_MODELS = ['deepseek-flash', 'gemini-4-hydrogen'];
 
   // 已知模型的特性提示；后台自定义的模型名无提示
   const MODEL_TIPS = {
@@ -1098,8 +1102,11 @@
      对 deepseek 这种单模型供应商等于原地重跑，重试十次也是十次一样的空转。
      这里要的是「换一家能出正文的」。次序：Gemini 4 Hydrogen → 3.8 Flash → deepseek。 */
   const FALLBACK_ORDER = ['gemini-4-hydrogen', 'gemini-3.8-flash', 'deepseek-flash'];
-  function fallbackModelFor(m) {
-    const usable = MODELS.filter(function (x) { return x.id !== m && x.configured !== false; });
+  function fallbackModelFor(m, exclude) {
+    const skip = exclude && typeof exclude.has === 'function' ? exclude : null;
+    const usable = MODELS.filter(function (x) {
+      return x.id !== m && x.configured !== false && !(skip && skip.has(x.id));
+    });
     for (let i = 0; i < FALLBACK_ORDER.length; i++) {
       const hit = usable.filter(function (x) { return x.id === FALLBACK_ORDER[i]; })[0];
       if (hit) return hit.id;
@@ -1196,6 +1203,25 @@
       })));
     } catch (e) { /* 脏数据不迁移 */ }
     lsSet('ly_models_v3', '1');
+  })();
+
+  /* 老用户默认模型迁移（2026-12-15）：把仍停留在旧默认组合
+     ['deepseek-flash','gemini-3.8-flash'] 的用户迁到新默认（3.8 → 4 Hydrogen）。
+     只迁移「一直没动过」的这组两项组合；用户自己选过其他组合一律不动（一次性标记 ly_models_v4）。 */
+  (function migrateUnstableDefaultModel() {
+    try {
+      if (localStorage.getItem('ly_models_v4') === '1') return;
+      const raw = localStorage.getItem('ly_models');
+      if (raw) {
+        const arr = JSON.parse(raw);
+        const oldDefaults = ['deepseek-flash', 'gemini-3.8-flash'];
+        if (Array.isArray(arr) && arr.length === oldDefaults.length &&
+          oldDefaults.every(function (id) { return arr.indexOf(id) >= 0; })) {
+          lsSet('ly_models', JSON.stringify(DEFAULT_MODELS));
+        }
+      }
+    } catch (e) { /* 脏数据不迁移 */ }
+    lsSet('ly_models_v4', '1');
   })();
 
   let selModels = loadSelModels();
@@ -1797,8 +1823,8 @@
     // 底下却是 gemini 写的稿——不说清楚，下次他会以为是 deepseek 忽然好了。
     const startModel = model;
     const withSwitchNote = function (s) {
-      if (!modelSwitched || model === startModel) return s;
-      return String(s) + '\n\n> ⚠ 本稿由 ' + model + ' 生成（' + startModel + ' 只思考未产出正文）。';
+      if (!modelSwitches || model === startModel) return s;
+      return String(s) + '\n\n> ⚠ 本稿由 ' + model + ' 生成（' + startModel + ' ' + (switchWhy || '未产出正文') + '）。';
     };
     // 连续「上游整条流没有内容」的次数。2026-10-27：旧版对它一视同仁地重试，
     // 极端情况打满 18 次、耗 180s（AI Gateway 日志里那串 1s 请求），用户全程呆看。
@@ -1814,16 +1840,24 @@
        状态条上「已输出 6.9k 字」还会跳回 0。这里一旦上屏过 200 字，后续 attempt 只更新
        状态行、不碰正文；真正的替换交给外层「残篇补发」那条既有通道（rewriteView）。 */
     let priorText = '';
-    /* 换模型只换一次（2026-10-28）。触发条件全是「这个模型压根不出正文」的确定性失败：
-       只想不答（REASONING_ONLY）、上游思考挂死（UPSTREAM_STALL）、连续空返回（EMPTY）。
-       旧版对这三类一视同仁地原地重试——deepseek-flash 实测一次点击连撞 6 次
-       （1 次 6.9k 字思考 + 5 次空返回），用户干等三分钟、烧掉 6 笔付费调用，字一个没拿到。 */
-    let modelSwitched = false;
+    /* 换模型（2026-12-15 扩展为最多 2 次，覆盖内置三款模型）。
+       触发条件：确定性失败——只想不答（REASONING_ONLY）、思考挂死（UPSTREAM_STALL）、
+       上游首字节/总超时（UPSTREAM_TIMEOUT / UPSTREAM_FIRST_BYTE_TIMEOUT / LLM_TIMEOUT）、
+       连续空返回（EMPTY）。旧版只换一次且**超时不换**：选中的 gemini-3.8-flash 上游
+       挂死 80s 后仍原地重试，180s 预算被耗尽，后续请求再遇网络抖动就只剩
+       「连续 3 次尝试都没有拿到完整断语」（2026-12-15 线上截图）。
+       现在每次失败立即换下一款未试过的可用模型，并重置时间预算与尝试额度。 */
+    const triedModels = new Set([startModel]);
+    let modelSwitches = 0;
+    let switchWhy = '';
+    const MAX_MODEL_SWITCHES = 2;
     const switchModelOnce = function (why) {
-      if (modelSwitched) return false;
-      const alt = fallbackModelFor(model);
-      if (!alt || alt === model) return false;
-      modelSwitched = true;
+      if (modelSwitches >= MAX_MODEL_SWITCHES) return false;
+      const alt = fallbackModelFor(model, triedModels);
+      if (!alt || alt === model || triedModels.has(alt)) return false;
+      triedModels.add(alt);
+      modelSwitches++;
+      switchWhy = why;
       model = alt;
       start = Date.now();   // 时间预算按“每个实际生成模型一份”重算，备选不继承前模型耗尽的剩余量
       emptyHits = 0; streamFails = 0;
@@ -2001,7 +2035,7 @@
            模型再要一稿；换过还不行就报错收手，让用户自己决定。 */
         if (sCode === 'REASONING_ONLY' || sCode === 'UPSTREAM_STALL') {
           details.push('第' + attempt + '次：' + sMsg);
-          if (switchModelOnce('该模型只思考不出正文')) continue;
+          if (switchModelOnce('只思考未产出正文')) continue;
           throw { kind: 'api', message: sMsg, detail: details.join(' | '), code: sCode };
         }
         /* 超时，但期间「只收到思考、正文为零」（2026-10-28 线上实测补的口子）。
@@ -2013,7 +2047,7 @@
           const n = thinkThisAttempt;
           const nTxt = (n > 999 ? (n / 1000).toFixed(1) + 'k' : n);
           details.push('第' + attempt + '次：只思考不出正文（' + nTxt + ' 字后静默）');
-          if (switchModelOnce('该模型只思考不出正文')) continue;
+          if (switchModelOnce('只思考未产出正文')) continue;
           throw {
             kind: 'api', code: 'REASONING_ONLY',
             message: '模型思考了 ' + nTxt + ' 字后不再输出，也没有给出正文，请换一个模型或把所测之事写得更具体',
@@ -2028,6 +2062,16 @@
         if (String(partial).length >= 200) {
           return stripStreamWarn(partial) + '\n\n> ⚠ 本卦断语传输中断（' + sMsg +
             '），以上为已收到的部分。';
+        }
+        /* 上游首字节超时 / 总超时（2026-12-15）：确定性失败，原地重试同一个挂死的模型
+           只会再等一次完整预算（线上实测 3.8 首字节 80s 不回，重试两次又撞上网络错误，
+           最终 3 次全败）。这里立即换下一款可用模型并重置预算；短暂等待 300ms 让浏览器
+           释放上一条已关闭的 SSE 连接，避免紧接着的 fetch 复用死连接报 Failed to fetch。 */
+        const timeoutCodes = { UPSTREAM_TIMEOUT: 1, UPSTREAM_FIRST_BYTE_TIMEOUT: 1, LLM_TIMEOUT: 1 };
+        if (pick(timeoutCodes, sCode)) {
+          details.push('第' + attempt + '次：' + sMsg);
+          if (switchModelOnce('响应超时')) { await sleep(300); continue; }
+          throw { kind: 'api', message: sMsg, detail: details.join(' | '), code: sCode };
         }
         if (sCode === 'EMPTY_UPSTREAM') {
           emptyHits++;
@@ -2074,6 +2118,13 @@
       }
       if (!res.ok) {
         const err = { kind: 'api', message: data.message || data.error || ('HTTP ' + res.status), detail: data.detail || '', code: data.error || '' };
+        // 首字节/总超时（快路径 504 JSON）：先换模型，不原地重试同一个挂死模型
+        const timeoutApi = { UPSTREAM_FIRST_BYTE_TIMEOUT: 1, LLM_TIMEOUT: 1, UPSTREAM_TIMEOUT: 1 };
+        if (pick(timeoutApi, err.code)) {
+          details.push('第' + attempt + '次：' + err.message);
+          if (switchModelOnce('响应超时')) { await sleep(300); continue; }
+          throw err;
+        }
         if (isRetriableError(res, data, 'api')) {
           /* 空返回（EMPTY）与空流同样按「连续两次即换模型」处理：服务端回 502 EMPTY
              表示上游给了一段没有 choices 的 JSON——AI Gateway 日志里那串「1 秒完成、

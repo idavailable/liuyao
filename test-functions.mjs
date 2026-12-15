@@ -1555,8 +1555,8 @@ const fbSlowR = await postGemEnv('gemini-3.8-flash', {
 });
 eq('主慢 503 + 备选挂起（慢路径）→ 先发 SSE 头', fbSlowR.status, 200);
 const fbSlowEv = await readSSEEvents(fbSlowR);
-eq('主慢 503 + 备选挂起（慢路径）→ 流内 UPSTREAM_TIMEOUT',
-  fbSlowEv.some(function (e) { return e.error === 'UPSTREAM_TIMEOUT'; }), true);
+eq('主慢 503 + 备选挂起（慢路径）→ 流内 UPSTREAM_FIRST_BYTE_TIMEOUT',
+  fbSlowEv.some(function (e) { return e.error === 'UPSTREAM_FIRST_BYTE_TIMEOUT'; }), true);
 eq('主慢 503 + 备选挂起（慢路径）→ 按首字节预算截止', Date.now() - fbSlowT < 3000, true);
 eq('主慢 503 + 备选挂起（慢路径）→ 同族降级确实发生', fbCalls, 2);
 

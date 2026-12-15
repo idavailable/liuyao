@@ -184,6 +184,9 @@ async function launchBrowser() {
   // 旧版只能靠用户自己再点一次；新版应在缺「结论：」行时自动重来一遍并覆盖 UI。
   {
     const page = await browser.newPage();
+    // 2026-12-15：默认已改为 deepseek + 4 Hydrogen；本组要测「3.8 残篇 → 补发换到 4 Hydrogen」，
+    // 故显式把本地选择固定为只选 3.8。
+    await page.addInitScript(() => localStorage.setItem('ly_models', JSON.stringify(['gemini-3.8-flash'])));
     const calls = [];
     const sse = t => 'data: ' + JSON.stringify({ t: t }) + '\n\n';
     await page.route('**/api/interpret', async route => {
@@ -200,10 +203,6 @@ async function launchBrowser() {
     for (let i = 0; i < 6; i++) { await page.click('#btnRandom'); await page.waitForTimeout(60); await page.click('#btnConfirm'); await page.waitForTimeout(60); }
     await page.selectOption('#useSelect', '父母');
     await page.waitForTimeout(300);
-    // 补发换模型的场景只在「同族还有另一款」时成立：默认选中的是 3.8 + deepseek，
-    // 点掉 deepseek 只留 3.8，补发就会落到 4 Hydrogen。
-    await page.click('.mchip[data-m="deepseek-flash"]');
-    await page.waitForTimeout(220);
     eq('只选 3.8 一列（补发测试前提）', await page.$$eval('.mchip.on', els => els.map(e => e.dataset.m)), ['gemini-3.8-flash']);
     await pickUse(page);   // 2026-11-03：裸盘面守卫要求先定用神（见 pickUse 注释）
     await page.click('#btnAI');
@@ -340,6 +339,44 @@ async function launchBrowser() {
     eq('已下架模型不会从 localStorage 复活', calls.some(c => c.model === 'gone-model'), false);
     eq('未配置模型连续空返回后切换', calls.map(c => c.model), ['custom-a', 'custom-a', 'custom-b']);
     eq('最终展示已配置模型的正式回答', (await page.evaluate(() => document.body.innerText)).indexOf('动态清单正式回答') >= 0, true);
+    await page.close();
+  }
+
+  // ---------- B7. 首字节超时自动换模型（2026-12-15） ----------
+  // 线上截图：gemini-3.8-flash 上游首字节 80s 超时，前端原地重试同一模型两次
+  // 又遇网络错误，最终「连续 3 次尝试都没有拿到完整断语」。
+  // 修复后：服务端在流内报 UPSTREAM_FIRST_BYTE_TIMEOUT，前端立即切换到备选模型
+  // （gemini-4-hydrogen）并重置时间预算，不再原地撞同一个挂死模型。
+  {
+    const page = await browser.newPage();
+    await page.addInitScript(() => localStorage.setItem('ly_models', JSON.stringify(['gemini-3.8-flash'])));
+    const calls = [];
+    await page.route('**/api/interpret', async route => {
+      calls.push(JSON.parse(route.request().postData() || '{}'));
+      if (calls.length === 1) {
+        return route.fulfill({
+          status: 200, contentType: 'text/event-stream',
+          body: 'data: ' + JSON.stringify({ error: 'UPSTREAM_FIRST_BYTE_TIMEOUT', message: '上游 30 秒内未返回首字节' }) + '\n\n'
+        });
+      }
+      return route.fulfill({
+        status: 200, contentType: 'application/json',
+        body: JSON.stringify({ reply: '一、卦象要点：用神得生。\n结论：吉\n应期：三日内\n验证标志：自动切换正式回答' })
+      });
+    });
+    console.log('B7. 首字节超时自动换模型');
+    await page.goto(BASE, { waitUntil: 'domcontentloaded' });
+    await page.waitForSelector('#btnRandom', { timeout: 15000 });
+    for (let i = 0; i < 6; i++) { await page.click('#btnRandom'); await page.waitForTimeout(60); await page.click('#btnConfirm'); await page.waitForTimeout(60); }
+    await pickUse(page);
+    await page.click('#btnAI');
+    await page.waitForFunction(() => document.body.innerText.indexOf('自动切换正式回答') >= 0, null, { timeout: 10000 });
+    eq('超时后只请求两次（不原地重试挂死模型）', calls.length, 2);
+    eq('第 1 次用所选 3.8，超时后切到 4 Hydrogen', calls.map(c => c.model), ['gemini-3.8-flash', 'gemini-4-hydrogen']);
+    const shownB7 = await page.evaluate(() => document.body.innerText);
+    eq('切换成功并展示正式回答', shownB7.indexOf('自动切换正式回答') >= 0, true);
+    eq('正文附注说明由备选模型生成', shownB7.indexOf('本稿由 gemini-4-hydrogen 生成') >= 0, true);
+    eq('附注写明切换原因（响应超时）', shownB7.indexOf('响应超时') >= 0, true);
     await page.close();
   }
 

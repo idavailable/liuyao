@@ -25,13 +25,15 @@
  *   LLM_TIMEOUT_MS    选填，上游大模型请求的**总**硬超时（毫秒），默认 300000（5 分钟）。
  *                      覆盖「建立连接 + 读完整个流」，防止上游挂起（不返回也不断开）时请求悬置。
  *                      注意它**不是**首字节约束：首字节由 LLM_FIRST_BYTE_MS 单独管。
- *   LLM_FIRST_BYTE_MS 选填，上游「吐首字节」的独立上限（毫秒），默认 80000（80 秒）。
+ *   LLM_FIRST_BYTE_MS 选填，上游「吐首字节」的独立上限（毫秒），默认 Gemini 30000、
+ *                      其余 80000（DeepSeek 直连首字节实测常 60~90s，需留足）。
  *                      为何单独设：CF 边缘约 100s 无数据即 524/reset，而 DeepSeek 经网关
  *                      首字节实测常 60~90s。旧版只有总超时（300s），永远轮不到自己报错，
  *                      用户拿到的是边缘 reset（AI Gateway 侧表现为 499/连接中断）。
  *                      设得比边缘阈值略低，才能在断连前由我们自己下发可读的终止事件。
- *                      （2026-10-29 DeepSeek 改直连后该阈值仍按原值保留：直连虽少一层
- *                      网关排队，但思考预算 32768 时首字节仍可能数十秒，80s 仍属合理。）
+ *                      Gemini 正常 2~30s 即回首字节，实测 gemini-3.8-flash 上游挂死时
+ *                      80s 才报错太久，故 2026-12-15 起 Gemini 单独收紧到 30s，前端收到
+ *                      UPSTREAM_FIRST_BYTE_TIMEOUT 后立刻切换备选模型重试。
  *   SSE_HEARTBEAT_MS  选填，SSE 空闲心跳间隔（毫秒），默认 10000，下限 1000（测试用）。
  *                      上游思考期可能数十秒无输出，CF 边缘约 100s 无数据即 524。
  *                      客户端把心跳也算作「链路还活着」，故它必须显著小于客户端 30s 空闲阈值。
@@ -695,9 +697,10 @@ export async function onRequestPost(context) {
   // 首字节独立守卫（2026-10-27）。旧版只有上面的总超时（默认 300s），而 CF 边缘在
   // 「约 100s 无任何字节」时就会 reset —— 于是 300s 那条永远轮不到触发，用户拿到的是
   // 一条没有任何 JSON 的断连。DeepSeek 经网关首字节实测 60~90s（探针：76s 后被 reset、
-  // 收到 0 字节），正落在这个窗口里。这里把首字节单独设上限（默认 80s < 边缘阈值），
-  // 让我们能在边缘动手之前自己下发可读的终止事件。
-  const firstByteMs = Math.max(1000, parseInt(env.LLM_FIRST_BYTE_MS || '80000', 10) || 80000);
+  // 收到 0 字节），正落在这个窗口里。这里把首字节单独设上限（Gemini 默认 30s、其余 80s，
+  // 均 < 边缘阈值），让我们能在边缘动手之前自己下发可读的终止事件。
+  const firstByteDefault = provider === 'gemini' ? 30000 : 80000;
+  const firstByteMs = Math.max(1000, parseInt(env.LLM_FIRST_BYTE_MS || String(firstByteDefault), 10) || firstByteDefault);
   let firstByteTimedOut = false;
   // 先发首字节的阈值：上游若在此时间内给出响应（正常流头 / 4xx / 5xx），沿用原有
   // 「直接返回 JSON 或流」的路径，错误语义与状态码一律不变；超过则先建 SSE 再等，
@@ -1222,10 +1225,11 @@ export async function onRequestPost(context) {
       }
     } catch (e) {
       // 上游断连 / abort（含超时）：告知客户端这是中断而非完篇
-      await writeErr(timedOut || firstByteTimedOut ? 'UPSTREAM_TIMEOUT' : 'UPSTREAM_STREAM_ERROR',
-        timedOut || firstByteTimedOut
-          ? ('上游 ' + Math.round((firstByteTimedOut ? firstByteMs : timeoutMs) / 1000) + ' 秒内未返回内容')
-          : ('上游连接中断：' + (e && e.message ? e.message : '未知原因')));
+      const fbErr = firstByteTimedOut && !timedOut;
+      await writeErr(fbErr ? 'UPSTREAM_FIRST_BYTE_TIMEOUT' : (timedOut ? 'UPSTREAM_TIMEOUT' : 'UPSTREAM_STREAM_ERROR'),
+        fbErr ? ('上游 ' + Math.round(firstByteMs / 1000) + ' 秒内未返回首字节')
+          : (timedOut ? ('上游 ' + Math.round(timeoutMs / 1000) + ' 秒内未返回内容')
+            : ('上游连接中断：' + (e && e.message ? e.message : '未知原因'))));
     } finally {
       clearInterval(stallTimer);
       // cancel() 返回 promise：流已 error 时以存储错误拒绝，必须挂 .catch
@@ -1275,11 +1279,13 @@ export async function onRequestPost(context) {
         if (r.cut) await frame({ warn: r.cut, message: '上游返回过长，已截断' });
       } catch (e) {
         if (clientGone) return;
+        const fbErr = firstByteTimedOut && !timedOut;
         await frame({
-          error: (timedOut || firstByteTimedOut) ? 'UPSTREAM_TIMEOUT' : 'UPSTREAM_STREAM_ERROR',
-          message: (timedOut || firstByteTimedOut)
-            ? ('上游 ' + Math.round((firstByteTimedOut ? firstByteMs : timeoutMs) / 1000) + ' 秒内未返回内容')
-            : ('上游连接中断：' + (e && e.message ? e.message : '未知原因'))
+          error: fbErr ? 'UPSTREAM_FIRST_BYTE_TIMEOUT' : (timedOut ? 'UPSTREAM_TIMEOUT' : 'UPSTREAM_STREAM_ERROR'),
+          message: fbErr
+            ? ('上游 ' + Math.round(firstByteMs / 1000) + ' 秒内未返回首字节')
+            : (timedOut ? ('上游 ' + Math.round(timeoutMs / 1000) + ' 秒内未返回内容')
+              : ('上游连接中断：' + (e && e.message ? e.message : '未知原因')))
         });
       } finally {
         s.finish();
