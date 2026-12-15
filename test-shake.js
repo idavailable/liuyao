@@ -372,11 +372,65 @@ async function launchBrowser() {
     await page.click('#btnAI');
     await page.waitForFunction(() => document.body.innerText.indexOf('自动切换正式回答') >= 0, null, { timeout: 10000 });
     eq('超时后只请求两次（不原地重试挂死模型）', calls.length, 2);
-    eq('第 1 次用所选 3.8，超时后切到 4 Hydrogen', calls.map(c => c.model), ['gemini-3.8-flash', 'gemini-4-hydrogen']);
+    eq('第 1 次用所选 3.8，超时后切到 hydrogen', calls.map(c => c.model), ['gemini-3.8-flash', 'gemini-4-hydrogen']);
     const shownB7 = await page.evaluate(() => document.body.innerText);
     eq('切换成功并展示正式回答', shownB7.indexOf('自动切换正式回答') >= 0, true);
     eq('正文附注说明由备选模型生成', shownB7.indexOf('本稿由 gemini-4-hydrogen 生成') >= 0, true);
     eq('附注写明切换原因（响应超时）', shownB7.indexOf('响应超时') >= 0, true);
+    await page.close();
+  }
+
+  // ---------- B7b. hydrogen 超时 → 落 3.8；两款都超时 → 不落 deepseek（2026-12-15） ----------
+  {
+    const page = await browser.newPage();
+    await page.addInitScript(() => localStorage.setItem('ly_models', JSON.stringify(['gemini-4-hydrogen'])));
+    const calls = [];
+    await page.route('**/api/interpret', async route => {
+      calls.push(JSON.parse(route.request().postData() || '{}'));
+      if (calls.length === 1) {
+        return route.fulfill({
+          status: 200, contentType: 'text/event-stream',
+          body: 'data: ' + JSON.stringify({ error: 'UPSTREAM_FIRST_BYTE_TIMEOUT', message: '上游 30 秒内未返回首字节' }) + '\n\n'
+        });
+      }
+      return route.fulfill({
+        status: 200, contentType: 'application/json',
+        body: JSON.stringify({ reply: '一、卦象要点：用神得生。\n结论：吉\n应期：三日内\n验证标志：hydrogen 超时落 3.8' })
+      });
+    });
+    console.log('B7b. hydrogen 超时落 3.8');
+    await page.goto(BASE, { waitUntil: 'domcontentloaded' });
+    await page.waitForSelector('#btnRandom', { timeout: 15000 });
+    for (let i = 0; i < 6; i++) { await page.click('#btnRandom'); await page.waitForTimeout(60); await page.click('#btnConfirm'); await page.waitForTimeout(60); }
+    await pickUse(page);
+    await page.click('#btnAI');
+    await page.waitForFunction(() => document.body.innerText.indexOf('hydrogen 超时落 3.8') >= 0, null, { timeout: 10000 });
+    eq('hydrogen 超时后切到 3.8（两次请求）', calls.map(c => c.model), ['gemini-4-hydrogen', 'gemini-3.8-flash']);
+    const shownB7b = await page.evaluate(() => document.body.innerText);
+    eq('附注写明由 3.8 生成', shownB7b.indexOf('本稿由 gemini-3.8-flash 生成') >= 0, true);
+    await page.close();
+  }
+  {
+    const page = await browser.newPage();
+    await page.addInitScript(() => localStorage.setItem('ly_models', JSON.stringify(['gemini-4-hydrogen'])));
+    const calls = [];
+    await page.route('**/api/interpret', async route => {
+      calls.push(JSON.parse(route.request().postData() || '{}'));
+      return route.fulfill({
+        status: 200, contentType: 'text/event-stream',
+        body: 'data: ' + JSON.stringify({ error: 'UPSTREAM_FIRST_BYTE_TIMEOUT', message: '上游 30 秒内未返回首字节' }) + '\n\n'
+      });
+    });
+    console.log('B7c. hydrogen 与 3.8 都超时不落 deepseek');
+    await page.goto(BASE, { waitUntil: 'domcontentloaded' });
+    await page.waitForSelector('#btnRandom', { timeout: 15000 });
+    for (let i = 0; i < 6; i++) { await page.click('#btnRandom'); await page.waitForTimeout(60); await page.click('#btnConfirm'); await page.waitForTimeout(60); }
+    await pickUse(page);
+    await page.click('#btnAI');
+    await page.waitForFunction(() => document.body.innerText.indexOf('连续') >= 0 || document.body.innerText.indexOf('超时') >= 0, null, { timeout: 10000 });
+    await page.waitForTimeout(600);
+    eq('两款 Gemini 都超时后停止（只请求这两款）', calls.map(c => c.model), ['gemini-4-hydrogen', 'gemini-3.8-flash']);
+    eq('自动降级不请求 deepseek', calls.some(c => c.model === 'deepseek-flash'), false);
     await page.close();
   }
 

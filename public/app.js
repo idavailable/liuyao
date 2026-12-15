@@ -1100,18 +1100,24 @@
   /* 「这个模型压根不产出正文」时的替补（2026-10-28 首版，2026-11-26 改口径）。
      与 retryModelFor 分工不同：那个只在同供应商里换另一款，
      对 deepseek 这种单模型供应商等于原地重跑，重试十次也是十次一样的空转。
-     这里要的是「换一家能出正文的」。次序：Gemini 4 Hydrogen → 3.8 Flash → deepseek。 */
-  const FALLBACK_ORDER = ['gemini-4-hydrogen', 'gemini-3.8-flash', 'deepseek-flash'];
+     这里要的是「换一款能出正文的」。次序：Gemini 4 Hydrogen ↔ 3.8 Flash 互备。
+     2026-12-15 按用户要求：自动降级只在 Gemini 两款之间进行，不落 deepseek
+     （hydrogen 失败落 3.8，3.8 失败落 hydrogen）。deepseek 若作为用户所选模型，
+     失败时仍可落到 Gemini，但任何模型都不会自动落到 deepseek。 */
+  const FALLBACK_ORDER = ['gemini-4-hydrogen', 'gemini-3.8-flash'];
+  const NO_FALLBACK_TO = ['deepseek-flash'];   // 不允许成为自动落点（用户明确要求）
   function fallbackModelFor(m, exclude) {
     const skip = exclude && typeof exclude.has === 'function' ? exclude : null;
     const usable = MODELS.filter(function (x) {
-      return x.id !== m && x.configured !== false && !(skip && skip.has(x.id));
+      return x.id !== m && x.configured !== false &&
+        NO_FALLBACK_TO.indexOf(x.id) < 0 && !(skip && skip.has(x.id));
     });
+    const cur = MODELS.filter(function (x) { return x.id === m; })[0];
     for (let i = 0; i < FALLBACK_ORDER.length; i++) {
       const hit = usable.filter(function (x) { return x.id === FALLBACK_ORDER[i]; })[0];
       if (hit) return hit.id;
     }
-    const cur = MODELS.filter(function (x) { return x.id === m; })[0];
+    // 动态清单里的自定义模型：先同供应商另一款，再任意可用款
     const same = cur ? usable.filter(function (x) { return x.pv === cur.pv; })[0] : null;
     if (same) return same.id;
     return usable.length ? usable[0].id : '';
@@ -1840,13 +1846,14 @@
        状态条上「已输出 6.9k 字」还会跳回 0。这里一旦上屏过 200 字，后续 attempt 只更新
        状态行、不碰正文；真正的替换交给外层「残篇补发」那条既有通道（rewriteView）。 */
     let priorText = '';
-    /* 换模型（2026-12-15 扩展为最多 2 次，覆盖内置三款模型）。
+    /* 换模型（2026-12-15 扩展为最多 2 次；2026-12-15 晚按用户要求收窄降级范围）。
        触发条件：确定性失败——只想不答（REASONING_ONLY）、思考挂死（UPSTREAM_STALL）、
        上游首字节/总超时（UPSTREAM_TIMEOUT / UPSTREAM_FIRST_BYTE_TIMEOUT / LLM_TIMEOUT）、
        连续空返回（EMPTY）。旧版只换一次且**超时不换**：选中的 gemini-3.8-flash 上游
        挂死 80s 后仍原地重试，180s 预算被耗尽，后续请求再遇网络抖动就只剩
        「连续 3 次尝试都没有拿到完整断语」（2026-12-15 线上截图）。
-       现在每次失败立即换下一款未试过的可用模型，并重置时间预算与尝试额度。 */
+       现在每次失败立即换下一款未试过的可用模型，并重置时间预算与尝试额度；
+       自动替补只在 Gemini 4 Hydrogen 与 3.8 Flash 之间互备，不落 deepseek。 */
     const triedModels = new Set([startModel]);
     let modelSwitches = 0;
     let switchWhy = '';
