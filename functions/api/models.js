@@ -7,10 +7,16 @@
 
 // 解析逻辑统一在 _lib.js，与 interpret.js 白名单共享同一口径
 // （内置三条同样取自 _lib.js 的 BUILTIN_MODELS，不再本地硬编码第二份）
-import { gptModelList, customProviders, customProviderWarnings, customKeyEnv, json, BUILTIN_MODELS } from './_lib.js';
+import { gptModelList, customProviders, customProviderWarnings, customKeyEnv, json, BUILTIN_MODELS,
+  rateLimitInfo, rateLimited } from './_lib.js';
 
 export async function onRequestGet(context) {
-  const { env } = context;
+  const { env, request } = context;
+  // 模型清单本身不烧 token，但也跟其它端点共用同一套 IP 限流，防脚本高频探测
+  if (request) {
+    const rl = await rateLimitInfo(request, env, 'models');
+    if (rl.blocked) return rateLimited(rl);
+  }
 
   const gptModels = gptModelList(env);
   const gptKeyed = !!(env.GPT_API_KEY || env.OPENAI_API_KEY);

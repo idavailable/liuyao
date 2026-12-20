@@ -1688,9 +1688,11 @@
     // 旧版按 502 处理会空转 20 轮、三分钟才降级，用户还以为「接口没就绪」。
     // 用 pick 而非 noRetry[data.error]：error 来自服务端响应，
     // noRetry['constructor'] 会因原型属性 truthy 而把本可重试的错误误判为不重试。
-    const noRetry = { BAD_JSON: 1, NO_PAN: 1, BAD_PROVIDER: 1, BAD_MODEL: 1, NO_KEY: 1, ACCESS_REQUIRED: 1, UPSTREAM_RATE_LIMITED: 1, UPSTREAM_FIRST_BYTE_TIMEOUT: 1 };
+    // RATE_LIMITED / TOO_MANY_ATTEMPTS 是本服务的限流与口令锁定，重试只会继续 429，
+    // 且每次重试都会写一次 D1 计数；列为不重试，直接把服务端文案（含 Retry-After 提示）交给用户。
+    const noRetry = { BAD_JSON: 1, NO_PAN: 1, BAD_PROVIDER: 1, BAD_MODEL: 1, NO_KEY: 1, ACCESS_REQUIRED: 1, UPSTREAM_RATE_LIMITED: 1, UPSTREAM_FIRST_BYTE_TIMEOUT: 1, RATE_LIMITED: 1, TOO_MANY_ATTEMPTS: 1 };
     if (data && data.error && pick(noRetry, data.error)) return false;
-    if (data && (data.error === 'LLM_ERROR' || data.error === 'LLM_TIMEOUT' || data.error === 'EMPTY' || data.error === 'RATE_LIMITED')) return true;
+    if (data && (data.error === 'LLM_ERROR' || data.error === 'LLM_TIMEOUT' || data.error === 'EMPTY')) return true;
     if (res && (res.status === 429 || res.status >= 500)) return true;
     return false;
   }
@@ -2031,7 +2033,7 @@
         // 2026-10-27 前服务端只在「响应头之前的失败」返回 JSON，这类错误天然走 API 分支；
         // 现在慢上游会先发 SSE 头，错误只能以流内事件送达，故这里必须补一份同样的分类规则。
         const sCode = (netErr && netErr.code) || '';
-        const noRetryStream = { UPSTREAM_RATE_LIMITED: 1, NO_KEY: 1, BAD_MODEL: 1, ACCESS_REQUIRED: 1 };
+        const noRetryStream = { UPSTREAM_RATE_LIMITED: 1, NO_KEY: 1, BAD_MODEL: 1, ACCESS_REQUIRED: 1, RATE_LIMITED: 1, TOO_MANY_ATTEMPTS: 1 };
         const sMsg = (netErr && netErr.message) || '未知原因';
         if (pick(noRetryStream, sCode)) {
           throw { kind: 'api', message: sMsg, detail: '', code: sCode };

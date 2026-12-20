@@ -19,7 +19,7 @@
  * 运行：npm run test:fn
  * ============================================================ */
 import { jsonWithin, safeEqual, onRequestGet, onRequestDelete, onRequestPost, sanitizeOutcome } from './functions/api/records.js';
-import { customProviders, gptModelList, isSafeModelId, isSafeProviderBase, json as libJson } from './functions/api/_lib.js';
+import { customProviders, gptModelList, isSafeModelId, isSafeProviderBase, json as libJson, rateLimited } from './functions/api/_lib.js';
 import { onRequestGet as modelsGet } from './functions/api/models.js';
 import { onRequestPost as interpretPost, isRateLimited, __rlState, SYSTEM_PROMPT, deltaText, deltaReasoning } from './functions/api/interpret.js';
 import { onRequestGet as ogGet } from './functions/index.js';
@@ -135,7 +135,7 @@ eq('去重逻辑仍生效（normal-model 只留一个）', mIds.filter(function 
 // D1 最小桩：记录被下发的 SQL 与被绑定的参数，用于断言「非法 id 不下探数据库」
 // bind 可变参（UPDATE 等多参语句全部记录）；run 的 meta.changes 可由 state.changes 控制（默认 1）
 function mkDb() {
-  const state = { sqls: [], bound: [], changes: 1, rows: [] };
+  const state = { sqls: [], bound: [], changes: 1, rows: [], rate: new Map() };
   return {
     state: state,
     prepare: function (sql) {
@@ -146,7 +146,20 @@ function mkDb() {
           state.bound.push(args);
           return {
             run: async function () { return { meta: { changes: state.changes } }; },
-            first: async function () { return null; },
+            first: async function () {
+              // 反滥用限流的 UPSERT（args = [bucket, ip, w, limit]）按真实语义模拟
+              // 自增与饱和（行到上限后 UPDATE 被 WHERE 跳过、RETURNING 无行 → null）。
+              if (sql.indexOf('INSERT INTO rate_hits') >= 0) {
+                const k = args[0] + '|' + args[1] + '|' + args[2];
+                const limit = Number(args[3]);
+                const cur = state.rate.get(k) || 0;
+                if (cur > limit) return null;
+                const n = cur + 1;
+                state.rate.set(k, n);
+                return { n: n };
+              }
+              return null;
+            },
             // 列表查询走 bind(...).all()（分页参数为占位符）。桩按 args 模拟
             // LIMIT ? OFFSET ?：last 两个参数是 [limit, offset]，否则原样返回。
             all: async function () {
@@ -2109,6 +2122,55 @@ eq('D1 计数：6 次放行、后续拒绝', [rlDb.slice(0, 6).filter(Boolean).l
 eq('D1 与内存计数互不干扰（不同 IP 另起一行）',
   await isRateLimited(new Request('https://x/', { headers: { 'CF-Connecting-IP': '203.0.113.91' } }),
     { LIUYAO_DB: rateDb, RATE_LIMIT_PER_MIN: '6' }), false);
+
+// ④c 多层反滥用：单 IP 日配额 / 全站分钟配额 / 全站日配额（防换 IP 代理池刷 token）
+const rlReq = function (ip) { return new Request('https://x/', { headers: { 'CF-Connecting-IP': ip } }); };
+const wideEnv = function (db, extra) {
+  return Object.assign({
+    LIUYAO_DB: db,
+    INTERPRET_RATE_PER_MIN: '100',
+    INTERPRET_RATE_PER_DAY: '100',
+    INTERPRET_GLOBAL_PER_MIN: '100',
+    INTERPRET_GLOBAL_PER_DAY: '100'
+  }, extra || {});
+};
+const ipDayEnv = wideEnv(mkRateDb(), { INTERPRET_RATE_PER_DAY: '2' });
+const ipDaySeq = [];
+for (let i = 0; i < 4; i++) ipDaySeq.push(await isRateLimited(rlReq('203.0.113.101'), ipDayEnv));
+eq('单 IP 日配额：前 2 放行、第 3 起拒绝', ipDaySeq, [false, false, true, true]);
+
+const gMinEnv = wideEnv(mkRateDb(), { INTERPRET_GLOBAL_PER_MIN: '1' });
+eq('全站分钟配额：第 1 个 IP 放行', await isRateLimited(rlReq('203.0.113.102'), gMinEnv), false);
+eq('全站分钟配额：换 IP 仍被全站桶拦下（防代理池）', await isRateLimited(rlReq('203.0.113.103'), gMinEnv), true);
+
+const gDayEnv = wideEnv(mkRateDb(), { INTERPRET_GLOBAL_PER_DAY: '2' });
+const gDaySeq = [];
+for (let i = 0; i < 3; i++) gDaySeq.push(await isRateLimited(rlReq('203.0.113.' + (110 + i)), gDayEnv));
+eq('全站日配额：前 2 放行、第 3 起拒绝', gDaySeq, [false, false, true]);
+
+const rlInfoRes = rateLimited({ scope: 'ip_day', retryAfter: 123 });
+eq('429 响应带 Retry-After 与 scope', [rlInfoRes.status, rlInfoRes.headers.get('retry-after'), (await rlInfoRes.json()).scope], [429, '123', 'ip_day']);
+
+// ④d 紧急停火：AI_KILL_SWITCH=1 时两个烧 token 端点直接 503，不碰计数与上游
+const killRes = await post({ GPT_API_KEY: 'k', GPT_MODELS: 'gpt-6-luna', AI_KILL_SWITCH: '1' });
+eq('interpret 停火开关 → 503 AI_DISABLED', [killRes.status, (await killRes.json()).error], [503, 'AI_DISABLED']);
+const voteKill = await votePost({
+  request: new Request('https://x/api/vote', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', 'CF-Connecting-IP': '203.0.113.120' },
+    body: JSON.stringify({ state: '盘面' })
+  }),
+  env: { AI_KILL_SWITCH: '1', AI: mkAI().ai }
+});
+eq('vote 停火开关 → 503 AI_DISABLED', [voteKill.status, (await voteKill.json()).error], [503, 'AI_DISABLED']);
+
+// ④e /api/models 也已接入同一套 IP 限流（防高频探测）
+const modelsLimitEnv = { LIUYAO_DB: mkRateDb(), MODELS_RATE_PER_MIN: '1' };
+const modelsReq = function (ip) {
+  return modelsGet({ request: new Request('https://x/api/models', { headers: { 'CF-Connecting-IP': ip } }), env: modelsLimitEnv });
+};
+eq('models 第 1 次放行', (await modelsReq('203.0.113.130')).status, 200);
+eq('models 第 2 次超限 → 429', (await modelsReq('203.0.113.130')).status, 429);
 
 // ⑤ 统一 json() 出口带 no-store / nosniff（旧版三份拷贝，加头只改一处）
 const hRes = libJson({ ok: true });

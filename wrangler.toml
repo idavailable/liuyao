@@ -43,18 +43,32 @@ binding = "AI"
 # 删完必须重新部署一次（Functions 持旧环境快照）。
 # DEEPSEEK_BASE_URL 只在需要换自建中转/代理时才设（非网关地址照旧生效）。
 
-# ---- 费用/访问闸门（2026-11-09 复核后改为默认开启）----
-# RATE_LIMIT_PER_MIN：按访客 IP 的每分钟请求上限，**覆盖 /api/interpret 与 /api/vote**。
-# 语义（2026-11-09 变更，旧文档的「未设置即不限流」已作废）：
-#   不设该变量 → 用代码内默认值：interpret 20 次/分、vote 6 次/分；
-#   设为正整数 → 两个端点统一按该值（此时 vote 也放宽到同值，按需自行权衡）；
-#   设为 "0"   → 显式关闭限流（仅本地压测/自建网关前置时使用）。
+# ---- 费用/访问闸门（反机器人刷 token：四层限流默认开启）----
+# 所有限流计数落 D1 rate_hits 表跨 isolate 共享（无 D1 时退回内存计数；
+# 全站配额只在有 D1 时生效，避免本地/测试环境的内存桶互相污染）。
+# 默认值（interpret / vote 为烧 token 端点，带全站配额）：
+#   interpret：单 IP 20/分、120/日；全站 40/分、600/日
+#   vote     ：单 IP  6/分、 30/日；全站 12/分、120/日（一轮 3 票 ≈ 17 neurons，免费 10k/日）
+#   records  ：单 IP 120/分、3000/日（只防刷库/拖库，不占 AI 预算）
+#   readings ：单 IP  60/分、1200/日
+#   models   ：单 IP  60/分、3000/日
+# 可用环境变量覆盖（均可不设）；自然日按北京时间（UTC+8）切换：
+#   RATE_LIMIT_PER_MIN   旧开关：>0 覆盖 interpret 与 vote 的每分钟上限；
+#                        显式设 "0" → 关闭这两个端点的全部限流（仅本地压测/排障用）。
+#   RATE_LIMIT_PER_DAY   作为两个端点单 IP 日配额的回退值（也可分端点设）。
+#   INTERPRET_RATE_PER_MIN / INTERPRET_RATE_PER_DAY
+#   INTERPRET_GLOBAL_PER_MIN / INTERPRET_GLOBAL_PER_DAY
+#   VOTE_RATE_PER_MIN / VOTE_RATE_PER_DAY / VOTE_GLOBAL_PER_MIN / VOTE_GLOBAL_PER_DAY
+#   RECORDS_RATE_PER_MIN / RECORDS_RATE_PER_DAY（READINGS_ / MODELS_ 同理）
+#   AI_KILL_SWITCH       设 "1" 时 /api/interpret 与 /api/vote 立即返回 503 AI_DISABLED
+#                        （不碰计数与上游，用于发现异常刷量时一键止血；改后需重新部署）。
 # 变更理由：2026-09-28 曾按「不限流」撤销，但 2026-11 复核确认 /api/interpret 无口令、
 # 无来源校验、无体积上限兜底，/api/vote 一次请求即烧 3 次 Workers AI（10k neurons/日
 # ≈ 500 轮）——一条 curl 循环就能把当日额度清空，站点 AI 功能整体不可用。
-# 计数落 D1 rate_hits 表跨 isolate 共享（无 D1 时退回内存计数），仍建议在 CF 后台配 Rate Limiting 规则兜底。
-# 真正的全局限流须在 CF 后台配 Rate Limiting 规则（见 docs/DEPLOY-SECURITY.md）。
+# 仅靠单 IP/分钟挡不住换 IP 代理池与分钟内并发，故加单 IP 日配额 + 全站每分/每日硬预算；
+# 仍建议在 CF 后台配 Rate Limiting 规则兜底（见 docs/DEPLOY-SECURITY.md）。
 # RATE_LIMIT_PER_MIN = "20"
+# AI_KILL_SWITCH = "1"
 
 # ALLOWED_ORIGINS：额外放行的跨站来源，逗号分隔（默认只认同源）。
 # 用于「自定义域名 + pages.dev 双入口」等场景；本文件留空即只认同源。
@@ -86,11 +100,12 @@ binding = "AI"
 # 若用 wrangler CLI 部署，需把 CUSTOM_PROVIDERS 同步写到这里（JSON 写成单行字符串）：
 # CUSTOM_PROVIDERS = '[{"id":"kimi","label":"Moonshot","base":"https://api.moonshot.cn/v1","models":["kimi-k2"]}]'
 
-# 费用/访问闸门现状（2026-11-09 复核）：
+# 费用/访问闸门现状：
 #   LIB_CODE            → secret，生产已设（卦例库**读 + 写**：浏览/装入/删除）
 #   ACCESS_CODE         → secret，生产未设（断卦免口令）
 #   RATE_LIMIT_PER_MIN  → 本文件 [vars]，未设，走代码默认（interpret 20/min、vote 6/min）
-# → /api/interpret 仍**无口令**，但已有：按 IP 限流（默认开）+ 同源/JSON 写守卫
-#   + 流式 512 KB 体积上限（不再依赖 Content-Length）。
+#   AI_KILL_SWITCH      → 本文件 [vars]，未设（正常放行）；紧急时可设 "1" 止血
+# → /api/interpret 仍**无口令**，但已有：四层限流（IP 分钟/日 + 全站分钟/日，默认开）
+#   + 口令失败计数落 D1 + 同源/JSON 写守卫 + 流式 512 KB 体积上限。
 # 仍建议在 CF 后台加一条 Rate Limiting 规则兜底（CLI 不支持，需控制台操作），
-# 因为 isolate 内计数挡不住「换 isolate」的分布式重放。
+# 因为代码限流依赖 D1 计数，边缘层的拦截更早、也更省 D1 写入。

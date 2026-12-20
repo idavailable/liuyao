@@ -1529,3 +1529,21 @@ first 更快（14s vs 27s）且能关思考，但**会漏结构行**：三次实
 
 **未改**：站内「开始断卦」「大模型断卦」等操作名词（六爻语境下指「解读此卦」，非效力承诺）；
 回执统计页既有的文案红线（不出现准确率/命中率类词）保持原样。
+
+### 2026-12-20：反机器人刷 token 限流（多层配额 + 口令失败落库 + 停火开关）
+
+**背景**：线上 AI 端点（`/api/interpret` 烧付费 API token、`/api/vote` 一轮 3 票 ≈ 17 neurons）
+原先只有单 IP 每分钟限流；换 IP/代理池或分钟内并发即可绕过，且口令失败计数仍是内存实现
+（本 zone isolate 几乎不复用，线上等于没有）。
+
+**改动**：`functions/api/_lib.js` 的 `rateLimit` 扩为 `rateLimitInfo`，四层闸门全部默认开启：
+单 IP 每分钟（20/6）、单 IP 北京自然日（120/30）、全站每分钟（40/12）、全站自然日（600/120），
+可用 `INTERPRET_*` / `VOTE_*` 环境变量覆盖，旧 `RATE_LIMIT_PER_MIN` 语义保留（0 关闭该端点全部限流）；
+D1 UPSERT 带 `WHERE n <= ?`，行饱和后不再自增（防被刷时 D1 写放大）；429 响应带 `Retry-After`
+与 `scope`。`requireCode` 失败计数同时落 D1 `rate_hits`（`auth:code`，10 分钟窗），成功清零；
+`AI_KILL_SWITCH=1` 让两个 AI 端点直接 503 止血。`records` / `readings` / `models` 也接入 IP 限流。
+前端 `app.js` 把 `RATE_LIMITED` / `TOO_MANY_ATTEMPTS` 列入不重试白名单，直接展示限流文案。
+测试：`test-functions.mjs` 392→445（IP 日配额、全站分钟/日配额含换 IP 拦截、429 Retry-After、
+停火开关、models 限流、mkDb 桩模拟 rate_hits 饱和）；`test-db.mjs` 11→13（真实 SQLite 验证
+口令连错 21 次 429 且 `auth:code` 行 n=20）。**未部署**（Functions 与 app.js 有变更，
+部署后生效；无需数据库迁移，复用既有 `rate_hits` 表）。

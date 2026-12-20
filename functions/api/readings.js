@@ -9,7 +9,7 @@
  */
 
 import { requireCode as requireCodeGate, ID_RE,
-  json, MAX_JSON_BODY, readJsonLimited, writeGuard } from './_lib.js';
+  json, MAX_JSON_BODY, readJsonLimited, writeGuard, rateLimitInfo, rateLimited } from './_lib.js';
 
 // cast_id 白名单与 records.js 共用 _lib.js 导出的同一份 ID_RE（P2-API-7，2026-11-03）：
 // 旧版两文件各存一份物理拷贝，违背「单一事实源」纪律，任一侧漏改即漂移。
@@ -18,7 +18,7 @@ const TASK_LIMIT = 50;
 const TASK_MAX_OFFSET = 100000;
 
 async function requireCode(request, env, message) {
-  return requireCodeGate(request, env.LIB_CODE || env.ACCESS_CODE, message);
+  return requireCodeGate(request, env.LIB_CODE || env.ACCESS_CODE, message, env);
 }
 
 // 北京日历日（UTC+8）：与 due_at 的口径一致（字典序即时间序）
@@ -28,6 +28,8 @@ export function beijingToday() {
 
 export async function onRequestGet(context) {
   const { request, env } = context;
+  const rl = await rateLimitInfo(request, env, 'readings');
+  if (rl.blocked) return rateLimited(rl);
   const denied = await requireCode(request, env, '需要访问口令'); if (denied) return denied;
   if (!env.LIUYAO_DB) return json({ error: 'NO_DB', message: '服务端未绑定 D1 数据库（变量名应为 LIUYAO_DB）' }, 503);
   const today = beijingToday();
@@ -58,6 +60,8 @@ export async function onRequestPost(context) {
   const { request, env } = context;
   // 跨站守卫先于口令：Content-Type 必须 JSON、Origin（若带）必须同源
   const badWrite = writeGuard(request, env); if (badWrite) return badWrite;
+  const rl = await rateLimitInfo(request, env, 'readings');
+  if (rl.blocked) return rateLimited(rl);
   const denied = await requireCode(request, env, '需要访问口令'); if (denied) return denied;
   if (!env.LIUYAO_DB) return json({ error: 'NO_DB', message: '服务端未绑定 D1 数据库（变量名应为 LIUYAO_DB）' }, 503);
   // 流式累计兜底：Content-Length 缺失/偏小时也读不到上限之外

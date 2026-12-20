@@ -52,7 +52,7 @@
 
 // 供应商解析共享层（白名单 / 自定义供应商 / json 响应 / 常量时间口令比较），与 models.js 同一口径
 import { customProviders, customKeyEnv, modelWhitelist, json, MAX_JSON_BODY, payloadTooLarge, requireCode as requireCodeGate,
-  writeGuard, readJsonLimited, rateLimit, rateLimited, _rlState } from './_lib.js';
+  writeGuard, readJsonLimited, rateLimitInfo, rateLimited, aiKillSwitch, _rlState } from './_lib.js';
 
 // 入模规模上限：单请求最多 6,000（排盘）+ 8×2,000（历史）≈ 22,000 字符。
 // 旧值 8,000 + 20×4,000 ≈ 88,000，在未设 ACCESS_CODE 时是可直接放大的费用敞口。
@@ -115,16 +115,14 @@ export async function readCapped(resp, max) {
   return out.slice(0, max);
 }
 
-// 按 IP 的滑动窗口限流。实现收敛到 _lib.js 的 rateLimit（与 vote/records 共用一套）：
-// 旧版三处各写一份，加严时漏改一处就出现「一个端点设了、另一个没设」的漂移。
-// 语义变化（2026-11-09 复核）：不再「未配置即不限流」——那等于默认无边界。
-// 现在未设 RATE_LIMIT_PER_MIN 时按 20 次/分/ IP 生效；显式设 0 才关闭。
-// 定 20 而非更严：首轮断卦 + 连续追问是真会一分钟内打满十几次的交互形态，
-// 而滥用者的成本瓶颈本来也不是「每分钟多少条」，是需要 CF 后台的全局限流规则兜底。
+// 限流收敛到 _lib.js 的 rateLimitInfo（四层闸门：单 IP 分钟/日 + 全站分钟/日）。
+// 未设 RATE_LIMIT_PER_MIN 时按 20 次/分/ IP 生效；显式设 0 才关闭该端点全部限流。
+// 定 20 而非更严：首轮断卦 + 连续追问是真会一分钟内打满十几次的交互形态。
+// 单 IP 只靠每分钟挡不住换 IP 代理池，故另有单 IP 日配额与全站每日硬预算兜底。
 export const INTERPRET_RATE_LIMIT = 20;
 
 export async function isRateLimited(request, env) {
-  return rateLimit(request, env, 'interpret', INTERPRET_RATE_LIMIT);
+  return (await rateLimitInfo(request, env, 'interpret', INTERPRET_RATE_LIMIT)).blocked;
 }
 
 // ⚠ 与 public/app.js 的 SYSTEM_PROMPT 为同一份契约的两处副本：
@@ -369,12 +367,18 @@ export async function onRequestPost(context) {
   const badWrite = writeGuard(request, env);
   if (badWrite) return badWrite;
 
-  if (await isRateLimited(request, env)) return rateLimited();
+  // 紧急停火：AI_KILL_SWITCH=1 时在任何计数/上游调用前直接 503（止血用）
+  const paused = aiKillSwitch(env);
+  if (paused) return paused;
 
-  // 口令闸走 _lib.js 的共享实现：常量时间比较 + 同 IP 失败计数（20 次/10 分钟 → 429）。
-  // 旧版此处只有 safeEqual，没有计数——一旦单独启用 ACCESS_CODE（且未设限流），
-  // 断卦端点就是无限速的爆破口；而 ACCESS_CODE 与 LIB_CODE 同源时可换取卦例库读权限。
-  const denied = await requireCodeGate(request, env.ACCESS_CODE, '需要访问口令');
+  // 四层闸门（IP 分钟 / IP 日 / 全站分钟 / 全站日）在碰上游之前收口；
+  // 任一触发即 429 + Retry-After，绝不再发一次付费模型请求。
+  const rl = await rateLimitInfo(request, env, 'interpret', INTERPRET_RATE_LIMIT);
+  if (rl.blocked) return rateLimited(rl);
+
+  // 口令闸走 _lib.js 的共享实现：常量时间比较 + 同 IP 失败计数（20 次/10 分钟 → 429），
+  // 失败计数落 D1（无 D1 时退回内存），跨 isolate 同样生效。
+  const denied = await requireCodeGate(request, env.ACCESS_CODE, '需要访问口令', env);
   if (denied) return denied;
 
   // 请求体读取：Content-Length 只作早退提示，真正的上限由流式累计兜底

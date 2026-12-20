@@ -10,7 +10,7 @@
  * 则跳过（不让旧运行时把测试卡红），本地 Node 24 必须实跑。
  */
 import { readFileSync } from 'node:fs';
-import { onRequestPost as recordsPost, onRequestDelete as recordsDelete } from './functions/api/records.js';
+import { onRequestPost as recordsPost, onRequestDelete as recordsDelete, onRequestGet as recordsGet } from './functions/api/records.js';
 import { onRequestPost as readingsPost } from './functions/api/readings.js';
 
 let pass = 0, fail = 0;
@@ -94,6 +94,20 @@ const rDel = await recordsDelete({
 });
 eq('删除卦例成功', rDel.status, 200);
 eq('删除卦例同步清掉 readings', db.prepare('SELECT COUNT(*) AS n FROM readings').get().n, 0);
+
+// ④ 口令失败计数落 D1（跨 isolate 生效）：同 IP 错 20 次后第 21 次 429
+const authEnv = { LIUYAO_DB: d1, LIB_CODE: 'k' };
+const badIp = '203.0.113.55';
+let authStatus = 0;
+for (let i = 0; i < 21; i++) {
+  const rr = await recordsGet({
+    request: new Request('https://x/api/records', { headers: { 'X-Access-Code': 'bad', 'CF-Connecting-IP': badIp } }),
+    env: authEnv
+  });
+  authStatus = rr.status;
+}
+eq('真实 D1：口令连错 21 次 → 429', authStatus, 429);
+eq('rate_hits 落库 auth:code 行 n=20', db.prepare("SELECT n FROM rate_hits WHERE bucket='auth:code' AND ip=?").get(badIp).n, 20);
 
 console.log('PASS: ' + pass + '  FAIL: ' + fail);
 process.exit(fail ? 1 : 0);

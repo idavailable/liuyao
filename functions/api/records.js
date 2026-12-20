@@ -10,7 +10,7 @@
  */
 
 import { safeEqual, bodyTooLarge, payloadTooLarge, requireCode as requireCodeGate, ID_RE,
-  json, MAX_JSON_BODY, readJsonLimited, writeGuard } from './_lib.js';
+  json, MAX_JSON_BODY, readJsonLimited, writeGuard, rateLimitInfo, rateLimited } from './_lib.js';
 
 // 保持既有 import 路径可用（test-functions.mjs 直接从此文件 import safeEqual）；
 // 实现已上移到 _lib.js，与 interpret.js 共用同一份常量时间比较
@@ -38,7 +38,7 @@ const PAGE_MAX_OFFSET = 100000;
 // 失败计数（防口令爆破）已上移到 _lib.js 的 requireCode，与 interpret.js 共用同一实现与
 // 同一份计数表——两端点若各写一份，姿态迟早漂移（本次审计即指出 interpret 侧无计数）。
 async function requireCode(request, env, message) {
-  return requireCodeGate(request, env.LIB_CODE || env.ACCESS_CODE, message);
+  return requireCodeGate(request, env.LIB_CODE || env.ACCESS_CODE, message, env);
 }
 
 async function checkAccess(request, env) { return requireCode(request, env, '需要访问口令'); }
@@ -231,6 +231,9 @@ async function handleOutcome(request, env) {
 
 export async function onRequestGet(context) {
   const { request, env } = context;
+  // 刷库/拖库保护：单 IP 每分钟 + 每日上限（不烧 token，不发全局配额）
+  const rl = await rateLimitInfo(request, env, 'records');
+  if (rl.blocked) return rateLimited(rl);
   const denied = await checkAccess(request, env); if (denied) return denied;
   if (!env.LIUYAO_DB) return noDb();
 
@@ -275,6 +278,8 @@ export async function onRequestDelete(context) {
   const { request, env } = context;
   // 跨站守卫先于口令：带 Origin 的跨站写请求直接 403，不必消耗一次口令比较
   const badWrite = writeGuard(request, env); if (badWrite) return badWrite;
+  const rl = await rateLimitInfo(request, env, 'records');
+  if (rl.blocked) return rateLimited(rl);
   const denied = await requireWriteCode(request, env); if (denied) return denied;
   if (!env.LIUYAO_DB) return noDb();
   const id = new URL(request.url).searchParams.get('id');
@@ -333,6 +338,8 @@ export async function onRequestPost(context) {
   const { request, env } = context;
   // 跨站守卫：Content-Type 必须 JSON、Origin（若带）必须同源——挡掉「借访客浏览器写库」
   const badWrite = writeGuard(request, env); if (badWrite) return badWrite;
+  const rl = await rateLimitInfo(request, env, 'records');
+  if (rl.blocked) return rateLimited(rl);
   const denied = await requireWriteCode(request, env); if (denied) return denied;
   const url = new URL(request.url);
   // 口令验证探针：POST /api/records?verify=1 只校验口令不落库

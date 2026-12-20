@@ -16,6 +16,9 @@
 | 6 | `interpret.js` / `vote.js` / `records.js` / `readings.js` | 上述守卫接入各写路径 | — |
 | 7 | `functions/index.js` | 改写过的 HTML 显式补 HSTS + nosniff | `_headers` 只管静态资产，Functions 响应漏网 |
 | 8 | `public/_headers` | 静态资源加 `Strict-Transport-Security: max-age=31536000; includeSubDomains` | 线上无 HSTS |
+| 9 | `functions/api/_lib.js` | 四层反滥用限流：单 IP 分钟/自然日 + 全站每分/每日硬预算（interpret 20/120/40/600，vote 6/30/12/120），429 带 `Retry-After`；`records` / `readings` / `models` 也接入 IP 限流 | 单 IP 每分挡不住换 IP 代理池与分钟内并发，一条脚本可把免费额度/付费 token 打光 |
+| 10 | `functions/api/_lib.js` | `requireCode` 口令失败计数同时落 D1 `rate_hits`（`auth:code`，10 分钟窗，同 IP 20 次 → 429），D1 不可用时退回内存；`AI_KILL_SWITCH=1` 可一键停掉两个 AI 端点（503） | 旧计数只在模块级 Map，线上 isolate 不复用等于没有 |
+| 11 | `public/app.js` | 收到 `RATE_LIMITED` / `TOO_MANY_ATTEMPTS` 不再重试，直接展示服务端限流文案 | 旧版把 429 当可重试，空转重试并继续写 D1 计数 |
 
 **行为上唯一需要留意的**：`RATE_LIMIT_PER_MIN` 从「可选」变成「默认 20/6」。若某天要做压测，
 显式设 `RATE_LIMIT_PER_MIN=0` 再部署。
@@ -119,8 +122,10 @@ HSTS 一旦被浏览器记住就不可撤回，确认后再开）。
 > 任何基于「模块级 Map」的计数（限流、口令失败次数）在线上都不会生效，
 > 无论阈值写多少。这类状态必须落到 D1 / KV / Durable Object 才能跨请求存活。
 
-`requireCode` 的口令失败计数目前仍是内存实现，结论同上——它只在设了 `ACCESS_CODE` 时才相关，
-且 `LIB_CODE` 为长随机串时爆破本身不可行；若将来要它真正生效，按 `rate_hits` 同样办法落库。
+`requireCode` 的口令失败计数自 2026-12-20 起也已落库（`rate_hits` 的 `auth:code` 桶，
+10 分钟窗、同 IP 20 次 → 429），D1 不可用时自动退回内存计数；无需额外建表，沿用既有
+`rate_hits`。四层限流默认值与环境变量覆盖见 `wrangler.toml` 的「费用/访问闸门」段；
+发现异常刷量时可在 Pages 后台设 `AI_KILL_SWITCH=1` 并重新部署，立即止血（503 AI_DISABLED）。
 
 线上验证记录（2026-11-09）：临时把阈值调成 1 的预览部署上，20 次请求出现 8 次 `429`，
 确认「计数 → 判定 → 拦截」链路通；生产保持 20/6。

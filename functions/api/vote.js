@@ -14,7 +14,7 @@
  *        basis 是**模型自述的规则名**（已剥书名号），一律未经原典核验 —— 前端据此渲染「依据层」，
  *        不得当作可回溯的古籍引文；可回溯的引文只在 core/analyze.js 的 basis 字段里。
  */
-import { json, requireCode as requireCodeGate, writeGuard, readJsonLimited, rateLimit, rateLimited } from './_lib.js';
+import { json, requireCode as requireCodeGate, writeGuard, readJsonLimited, rateLimitInfo, rateLimited, aiKillSwitch } from './_lib.js';
 
 const MAX_STATE = 1500;
 const MAX_ASK = 200;
@@ -253,14 +253,18 @@ export async function onRequestPost(context) {
   // 纯头部判断、零 I/O，必须放在限流之前——否则被拒请求仍会消耗配额并写 rate_hits。
   const badWrite = writeGuard(request, env);
   if (badWrite) return badWrite;
+  // 紧急停火开关：止血时不碰 AI 绑定也不写计数
+  const paused = aiKillSwitch(env);
+  if (paused) return paused;
   // 限流在守卫之后、且在碰 AI 绑定之前：本端点是三个模型一次打满，是全站最贵的接口。
-  if (await rateLimit(request, env, 'vote', VOTE_RATE_LIMIT)) return rateLimited();
+  // 四层闸门（IP 分钟/日 + 全站分钟/日）任一触发即 429。
+  const rl = await rateLimitInfo(request, env, 'vote', VOTE_RATE_LIMIT);
+  if (rl.blocked) return rateLimited(rl);
   if (!env || !env.AI) {
     return json({ error: 'NO_AI_BINDING', message: '未绑定 Workers AI（wrangler.toml 加 [ai] binding = "AI"，或在 Pages 设置里添加 AI 绑定）' }, 503);
   }
-  // 口令闸：与 interpret/records 同源（_lib.js requireCode）。vote 虽走 Workers AI 免费额度，
-  // 但 README 承诺「所有接口都需口令」，故设 ACCESS_CODE 后此处同样拦截（审计 P1-2）。
-  const denied = await requireCodeGate(request, env.ACCESS_CODE, '需要访问口令');
+  // 口令闸：与 interpret/records 同源（_lib.js requireCode，失败计数落 D1）。
+  const denied = await requireCodeGate(request, env.ACCESS_CODE, '需要访问口令', env);
   if (denied) return denied;
   // 请求体：Content-Length 只作早退，实际上限由流式累计兜底（32 KB 足够盘面 + 追问）
   const read = await readJsonLimited(request, 32 * 1024);

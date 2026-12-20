@@ -129,85 +129,220 @@ export async function readJsonLimited(request, max) {
   }
 }
 
-// 按 IP 的滑动窗口限流（共享实现）。默认**开启**——「未配置即不限流」在
-// 2026-11 复核时被判定为高危：/api/interpret 与 /api/vote 不设口令时是
-// 零成本额度消耗口，一条 curl 循环就能打光当日 Workers AI 免费额度。
-// 现行语义：
-//   RATE_LIMIT_PER_MIN 未设 → 用调用方给的默认值（interpret 20、vote 6）；
-//   显式设 0 或负数        → 关闭（本地压测/自建网关前置时用）；
-//   取不到 IP              → 不计数（非 CF 环境下别假装有边界）。
+// ============================================================
+// 反滥用限流（共享实现，四层闸门全部默认开启）
+// ------------------------------------------------------------
+// 为什么不止「单 IP 每分钟」：一条 curl 循环能打光额度只是最粗的刷法；
+// 换 IP/代理池、或一分钟内并发几十条请求，都能绕过单 IP 分钟桶。
+// 四层闸门各管一件事：
+//   ① 单 IP 每分钟  —— 挡住单地址循环与手滑连点（bucket = 端点名）
+//   ② 单 IP 自然日  —— 给单个访客的日消耗封顶（bucket = d:<端点名>:ip）
+//   ③ 全站每分钟    —— 挡住代理池瞬时洪峰（bucket = g:<端点名>，ip = '*'）
+//   ④ 全站自然日    —— 给整站 AI 支出一个硬预算（bucket = d:g:<端点名>，ip = '*'）
+// 后两层只对烧 token 的 AI 端点（interpret / vote）启用；records/readings/models
+// 只做单 IP 分钟 + 日粒度保护（它们不烧模型额度，主要是防拖库/刷库）。
+// 自然日按北京时间（UTC+8）切换，与站点其余日期口径一致。
+//
+// 环境变量（均可不设，走默认值）：
+//   RATE_LIMIT_PER_MIN       旧开关：>0 时覆盖 interpret 与 vote 的每分钟上限；
+//                            显式设 0/负数 → 整体关闭这两个端点的限流（压测用）。
+//   <端点>_RATE_PER_MIN / _RATE_PER_DAY / _GLOBAL_PER_MIN / _GLOBAL_PER_DAY
+//   例如 INTERPRET_RATE_PER_DAY=80、VOTE_GLOBAL_PER_DAY=80。
+//   取不到 IP                → 跳过计数（非 CF 环境下不假装有边界）。
 //
 // 存储：优先 D1（跨 isolate 全局一致），无 DB 绑定或表缺失时退化为 isolate 内存。
 // 为什么必须落库：2026-11-09 线上实测本 zone 的 Pages Functions **几乎不复用 isolate**——
-// 连续 5 次请求各自命中全新实例（自增计数停在 1）。纯内存计数在线上等于没有，
-// 这也是旧版「同 IP 错 20 次锁 10 分钟」从未在线上生效的原因。
-// 表结构见 schema.sql：
-//   rate_hits(bucket TEXT, ip TEXT, w INTEGER, n INTEGER, PRIMARY KEY(bucket, ip, w))
-// w = floor(now/60000)，一行代表「某端点 + 某 IP + 某一分钟」的计数。
-// 代价：每个受保护请求多一次 D1 写（免费额度 10 万行/日，本站在此量级下可忽略）。
+// 连续 5 次请求各自命中全新实例（自增计数停在 1）。纯内存计数在线上等于没有。
+// 表结构见 schema.sql：rate_hits(bucket, ip, w, n)，PRIMARY KEY(bucket, ip, w)。
+//   w 的尺度由 bucket 前缀区分：
+//     普通 bucket / g:*  → floor(now / 60000)        （分钟）
+//     d:*                → floor((now+8h) / 86400000) （北京自然日）
+//     auth:*             → floor(now / 600000)        （口令失败 10 分钟窗）
+// 写放大优化：UPSERT 的 DO UPDATE 带 `WHERE n <= ?`，计数到上限+1 后不再自增，
+// RETURNING 为空即判定超限——被持续刷时不会对同一行反复写 D1。
 const RL_BUCKETS = new Map();   // 内存回退：name → Map(ip → number[])
 const RL_MAX_IPS = 5000;
 const RL_WINDOW_MS = 60000;
+const RL_DAY_MS = 86400000;
+const RL_TZ_OFFSET_MS = 8 * 3600 * 1000;   // 北京时间自然日边界
 
-function limitOf(env, defLimit) {
-  const raw = env && env.RATE_LIMIT_PER_MIN;
-  const limit = (raw === undefined || raw === null || raw === '') ? (defLimit || 10) : parseInt(raw, 10);
-  return (!isFinite(limit) || limit <= 0) ? 0 : limit;
+// 各端点的默认预算。改默认值前先权衡：interpret 一次调用烧上游付费 token，
+// vote 一次三票 ≈ 17 neurons（Workers AI 免费额度 10k neurons/天 ≈ 500 轮）。
+export const RATE_LIMIT_PROFILES = {
+  interpret: { minute: 20, day: 120, globalMinute: 40, globalDay: 600 },
+  vote:      { minute: 6,  day: 30,  globalMinute: 12, globalDay: 120 },
+  records:   { minute: 120, day: 3000 },
+  readings:  { minute: 60,  day: 1200 },
+  models:    { minute: 60,  day: 3000 }
+};
+
+function rawEnv(env, key) {
+  if (!env) return undefined;
+  const v = env[key];
+  return (v === undefined || v === null || v === '') ? undefined : v;
+}
+
+function numEnv(env, keys, def) {
+  for (let i = 0; i < keys.length; i++) {
+    const raw = rawEnv(env, keys[i]);
+    if (raw === undefined) continue;
+    const n = parseInt(String(raw), 10);
+    return isFinite(n) ? n : def;
+  }
+  return def;
+}
+
+function buildProfile(env, name, defLimit) {
+  const base = RATE_LIMIT_PROFILES[name] || { minute: defLimit > 0 ? defLimit : 10, day: 0 };
+  const isAi = name === 'interpret' || name === 'vote';
+  let minute = defLimit > 0 ? defLimit : (base.minute || 0);
+  let day = base.day || 0;
+  let globalMinute = base.globalMinute || 0;
+  let globalDay = base.globalDay || 0;
+  if (isAi) {
+    // 兼容旧开关：显式 0 → 关闭该端点全部限流层；正数 → 覆盖每分钟上限
+    const legacyMin = rawEnv(env, 'RATE_LIMIT_PER_MIN');
+    if (legacyMin !== undefined) {
+      const n = parseInt(String(legacyMin), 10);
+      if (isFinite(n)) {
+        if (n <= 0) return { disabled: true };
+        minute = n;
+      }
+    }
+    const prefix = name === 'interpret' ? 'INTERPRET' : 'VOTE';
+    minute = numEnv(env, [prefix + '_RATE_PER_MIN'], minute);
+    day = numEnv(env, [prefix + '_RATE_PER_DAY', 'RATE_LIMIT_PER_DAY'], day);
+    globalMinute = numEnv(env, [prefix + '_GLOBAL_PER_MIN'], globalMinute);
+    globalDay = numEnv(env, [prefix + '_GLOBAL_PER_DAY'], globalDay);
+  } else {
+    const prefix = String(name || '').toUpperCase().replace(/[^A-Z0-9]/g, '_');
+    minute = numEnv(env, [prefix + '_RATE_PER_MIN'], minute);
+    day = numEnv(env, [prefix + '_RATE_PER_DAY'], day);
+  }
+  return { disabled: false, minute: minute, day: day, globalMinute: globalMinute, globalDay: globalDay };
+}
+
+function retryAfterMinute(now) {
+  return Math.max(1, Math.ceil((RL_WINDOW_MS - (now % RL_WINDOW_MS)) / 1000));
+}
+function retryAfterDay(now) {
+  const shifted = now + RL_TZ_OFFSET_MS;
+  return Math.max(1, Math.ceil((RL_DAY_MS - (shifted % RL_DAY_MS)) / 1000));
+}
+
+// 紧急停火开关：AI_KILL_SWITCH=1 时直接停止所有烧 token 的端点（不碰 D1）
+export function aiKillSwitch(env) {
+  const v = String((env && env.AI_KILL_SWITCH) || '').trim().toLowerCase();
+  if (v === '1' || v === 'true' || v === 'on') {
+    return json({ error: 'AI_DISABLED', message: 'AI 服务暂时停用，请稍后再试' }, 503);
+  }
+  return null;
 }
 
 // 内存回退实现（无 DB 时用；测试也走这条，便于断言滑窗边界）
-function memoryHit(name, ip, limit) {
+function memoryHit(name, ip, limit, windowMs, now) {
   let bucket = RL_BUCKETS.get(name);
   if (!bucket) { bucket = new Map(); RL_BUCKETS.set(name, bucket); }
-  const now = Date.now();
   if (bucket.size > RL_MAX_IPS) {
     bucket.forEach(function (arr, k) {
-      if (!arr.length || now - arr[arr.length - 1] >= RL_WINDOW_MS) bucket.delete(k);
+      if (!arr.length || now - arr[arr.length - 1] >= windowMs) bucket.delete(k);
     });
   }
   let hits = bucket.get(ip);
   if (!hits) { hits = []; bucket.set(ip, hits); }
   let keep = 0;
-  for (let i = 0; i < hits.length; i++) { if (now - hits[i] < RL_WINDOW_MS) hits[keep++] = hits[i]; }
+  for (let i = 0; i < hits.length; i++) { if (now - hits[i] < windowMs) hits[keep++] = hits[i]; }
   hits.length = keep;
   if (hits.length >= limit) return true;   // 达限即拒且不入队，数组长度硬封顶
   hits.push(now);
   return false;
 }
 
-// D1 实现：UPSERT + RETURNING 一次往返拿到自增后的计数
-async function dbHit(env, name, ip, limit) {
-  const w = Math.floor(Date.now() / RL_WINDOW_MS);
+// D1 实现：UPSERT + RETURNING 一次往返拿到自增后的计数。
+// 行到上限后 UPDATE 被 WHERE 跳过 → RETURNING 无行（first() 返回 null）→ 判定超限。
+async function dbHit(env, bucket, ip, w, limit) {
   const row = await env.LIUYAO_DB.prepare(
     'INSERT INTO rate_hits (bucket, ip, w, n) VALUES (?, ?, ?, 1) ' +
-    'ON CONFLICT(bucket, ip, w) DO UPDATE SET n = n + 1 RETURNING n'
-  ).bind(name, ip, w).first();
-  const n = row ? Number(row.n != null ? row.n : row['n']) : 0;
-  // 概率清理（1%）：只删 3 小时前的行，避免表随时间无限增长
-  if (Math.random() < 0.01) {
-    try { await env.LIUYAO_DB.prepare('DELETE FROM rate_hits WHERE w < ?').bind(w - 180).run(); }
-    catch (e) { /* 清理失败不影响本次判定 */ }
-  }
-  return n > limit;
+    'ON CONFLICT(bucket, ip, w) DO UPDATE SET n = n + 1 WHERE n <= ? RETURNING n'
+  ).bind(bucket, ip, w, limit).first();
+  if (!row) return true;
+  const n = Number(row.n != null ? row.n : row['n']);
+  return !isFinite(n) || n > limit;
 }
 
-export async function rateLimit(request, env, name, defLimit) {
-  const limit = limitOf(env, defLimit);
-  if (!limit) return false;
-  const ip = clientIp(request);
-  if (!ip) return false;
-  if (!env || !env.LIUYAO_DB) return memoryHit(name, ip, limit);
+async function hitWindow(env, bucket, ip, limit, w, windowMs, now) {
+  if (!env || !env.LIUYAO_DB) return memoryHit(bucket, ip, limit, windowMs, now);
   try {
-    return await dbHit(env, name, ip, limit);
+    return await dbHit(env, bucket, ip, w, limit);
   } catch (e) {
     // 表缺失（尚未执行 schema.sql）/D1 抖动：退化为内存计数，绝不因限流设施故障而 5xx
     console.warn('[liuyao] 限流计数落库失败，退化为内存计数:', e && e.message);
-    return memoryHit(name, ip, limit);
+    return memoryHit(bucket, ip, limit, windowMs, now);
   }
 }
 
-export function rateLimited() {
-  return json({ error: 'RATE_LIMITED', message: '请求过于频繁，请稍后重试' }, 429);
+// 概率清理（1%）：分钟桶留 3 小时、日桶留 7 天、口令失败桶留 10 天。
+// 分桶前缀判断，避免把 w 尺度不同的日/口令桶按分钟截断误删。
+async function maybeCleanup(env, now) {
+  if (!env || !env.LIUYAO_DB) return;
+  if (Math.random() >= 0.01) return;
+  const mw = Math.floor(now / RL_WINDOW_MS);
+  const dw = Math.floor((now + RL_TZ_OFFSET_MS) / RL_DAY_MS);
+  const aw = Math.floor(now / AUTH_WINDOW_MS);
+  try {
+    await env.LIUYAO_DB.prepare(
+      'DELETE FROM rate_hits WHERE (bucket NOT LIKE ? AND bucket NOT LIKE ? AND w < ?) ' +
+      'OR (bucket LIKE ? AND w < ?) OR (bucket LIKE ? AND w < ?)'
+    ).bind('d:%', 'auth:%', mw - 180, 'd:%', dw - 7, 'auth:%', aw - 1440).run();
+  } catch (e) { /* 清理失败不影响本次判定 */ }
+}
+
+// 返回 { blocked, scope, retryAfter }；blocked=false 时其余字段不存在。
+export async function rateLimitInfo(request, env, name, defLimit) {
+  const p = buildProfile(env, name, defLimit);
+  if (p.disabled) return { blocked: false };
+  const ip = clientIp(request);
+  if (!ip) return { blocked: false };
+  const now = Date.now();
+  const minuteW = Math.floor(now / RL_WINDOW_MS);
+  const dayW = Math.floor((now + RL_TZ_OFFSET_MS) / RL_DAY_MS);
+  await maybeCleanup(env, now);
+
+  if (p.minute > 0 && await hitWindow(env, name, ip, p.minute, minuteW, RL_WINDOW_MS, now)) {
+    return { blocked: true, scope: 'ip_minute', retryAfter: retryAfterMinute(now) };
+  }
+  if (p.day > 0 && await hitWindow(env, 'd:' + name + ':ip', ip, p.day, dayW, RL_DAY_MS, now)) {
+    return { blocked: true, scope: 'ip_day', retryAfter: retryAfterDay(now) };
+  }
+  // 全站配额只走 D1：没有 D1 就没有跨 isolate 的共享口径（本地/测试环境），
+  // 单 isolate 内存里的「全站计数」会随实例启动清零、还会把不同测试的请求混在一个桶里。
+  if (env && env.LIUYAO_DB) {
+    if (p.globalMinute > 0 && await hitWindow(env, 'g:' + name, '*', p.globalMinute, minuteW, RL_WINDOW_MS, now)) {
+      return { blocked: true, scope: 'global_minute', retryAfter: retryAfterMinute(now) };
+    }
+    if (p.globalDay > 0 && await hitWindow(env, 'd:g:' + name, '*', p.globalDay, dayW, RL_DAY_MS, now)) {
+      return { blocked: true, scope: 'global_day', retryAfter: retryAfterDay(now) };
+    }
+  }
+  return { blocked: false };
+}
+
+export async function rateLimit(request, env, name, defLimit) {
+  return (await rateLimitInfo(request, env, name, defLimit)).blocked;
+}
+
+export function rateLimited(info) {
+  const scope = info && info.scope;
+  let message = '请求过于频繁，请稍后重试';
+  if (scope === 'ip_day') message = '今日请求次数已达上限，请明天再试';
+  else if (scope === 'global_day') message = '本站今日 AI 额度已用完，请明天再试';
+  else if (scope === 'global_minute') message = '当前访问高峰，请稍后再试';
+  const payload = { error: 'RATE_LIMITED', message: message };
+  if (scope) payload.scope = scope;
+  const res = json(payload, 429);
+  const ra = (info && info.retryAfter) ? info.retryAfter : 60;
+  res.headers.set('Retry-After', String(ra));
+  return res;
 }
 
 // 仅供测试读取内存回退桶的内部状态（不导出桶本体，避免测试耦合实现细节）
@@ -256,12 +391,44 @@ export async function safeEqual(input, expected) {
 // 而 ACCESS_CODE 与 LIB_CODE 同源时可被用来换取卦例库读权限。
 //
 // safeEqual 只保证单次比较不泄露时序，不防高频试错。同 IP 10 分钟内错 20 次 → 429，
-// 成功一次立即清零。计数在模块级 Map 中，跨 isolate 不共享，与 interpret 的限流同属
-// 「成本抑制」而非安全边界。
+// 成功一次立即清零。计数同时写内存 Map 与 D1 rate_hits（bucket='auth:code'）：
+// 线上 isolate 几乎不复用，只靠内存计数在线上等于没有（同限流落库的原因）。
+// D1 不可用时自动退回内存计数，绝不因计数设施故障而 5xx。
 const AUTH_FAILS = new Map();      // ip → { n, until }
 const AUTH_MAX_FAILS = 20;
 const AUTH_WINDOW_MS = 10 * 60 * 1000;
 const AUTH_MAX_IPS = 5000;
+const AUTH_BUCKET = 'auth:code';
+
+async function authDbCount(env, key, w) {
+  try {
+    const row = await env.LIUYAO_DB.prepare(
+      'SELECT n FROM rate_hits WHERE bucket = ? AND ip = ? AND w = ?'
+    ).bind(AUTH_BUCKET, key, w).first();
+    if (!row) return 0;
+    const n = Number(row.n != null ? row.n : row['n']);
+    return isFinite(n) ? n : 0;
+  } catch (e) {
+    console.warn('[liuyao] 口令失败计数读取失败，退化为内存计数:', e && e.message);
+    return -1;
+  }
+}
+
+async function authDbFail(env, key, w) {
+  try {
+    await env.LIUYAO_DB.prepare(
+      'INSERT INTO rate_hits (bucket, ip, w, n) VALUES (?, ?, ?, 1) ' +
+      'ON CONFLICT(bucket, ip, w) DO UPDATE SET n = n + 1 WHERE n <= ? RETURNING n'
+    ).bind(AUTH_BUCKET, key, w, AUTH_MAX_FAILS).first();
+  } catch (e) { /* 内存计数继续兜底 */ }
+}
+
+async function authDbClear(env, key) {
+  try {
+    await env.LIUYAO_DB.prepare('DELETE FROM rate_hits WHERE bucket = ? AND ip = ?')
+      .bind(AUTH_BUCKET, key).run();
+  } catch (e) { /* 清理失败无妨，10 分钟窗后自然失效 */ }
+}
 
 function authKey(request) {
   // CF-Connecting-IP 由边缘写入、客户端伪造会被剥离；X-Forwarded-For 仅非 CF 部署回退。
@@ -276,19 +443,27 @@ function authKey(request) {
 }
 
 // 返回 null 表示放行；否则返回应直接下发的 Response（401 / 429）
-export async function requireCode(request, expected, message) {
+// env 选填（第 4 参）：传入后有 D1 时失败计数落库，跨 isolate 生效。
+export async function requireCode(request, expected, message, env) {
   if (!expected) return null;   // 未配置口令：保持开放（向后兼容本地/测试环境）
   const key = authKey(request);
   const now = Date.now();
+  const w = Math.floor(now / AUTH_WINDOW_MS);
   // P2-API-3(a)：无 IP 不计数（fail-open）——查表、锁定、累计三处都按 key 为空跳过
   let rec = key ? AUTH_FAILS.get(key) : undefined;
   if (rec && now >= rec.until) { AUTH_FAILS.delete(key); rec = undefined; }
-  if (rec && rec.n >= AUTH_MAX_FAILS) {
-    return json({ error: 'TOO_MANY_ATTEMPTS', message: '口令错误次数过多，请 10 分钟后再试' }, 429);
+  let dbCount = -1;
+  if (key && env && env.LIUYAO_DB) dbCount = await authDbCount(env, key, w);
+  const fails = Math.max(rec ? rec.n : 0, dbCount > 0 ? dbCount : 0);
+  if (fails >= AUTH_MAX_FAILS) {
+    const res = json({ error: 'TOO_MANY_ATTEMPTS', message: '口令错误次数过多，请 10 分钟后再试' }, 429);
+    res.headers.set('Retry-After', String(Math.max(1, Math.ceil((AUTH_WINDOW_MS - (now % AUTH_WINDOW_MS)) / 1000))));
+    return res;
   }
   const given = request.headers.get('X-Access-Code') || '';
   if (await safeEqual(given, expected)) {
     if (rec) AUTH_FAILS.delete(key);
+    if (dbCount > 0 && env && env.LIUYAO_DB) await authDbClear(env, key);
     return null;
   }
   // P2-4（dsh 2026-11-09）：只有「带了口令但错了」才计数。缺口令的 401 是未登录，
@@ -298,6 +473,7 @@ export async function requireCode(request, expected, message) {
     if (!rec) rec = { n: 0, until: now + AUTH_WINDOW_MS };
     rec.n++;
     AUTH_FAILS.set(key, rec);
+    if (env && env.LIUYAO_DB) await authDbFail(env, key, w);
     // P2-API-3(b)（2026-11-03）：超 AUTH_MAX_IPS 时旧版只删已过期条目——未过期
     // 条目不受影响，Map 仍可无界增长（注释声称的「成本抑制上限」实际不存在）。
     // 现在先删过期，仍超限则淘汰最旧条目：Map 迭代序即插入序，取第一个 key 删。
