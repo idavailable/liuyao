@@ -611,6 +611,18 @@
     box.innerHTML = '<b>问法提示</b>　' + esc(d.hint).replace(/\n/g, '<br>');
   }
 
+  /* 判语折叠（2026-12-31 信息分层）：
+     正常分析完成后判语默认收起，首屏只留「粗判 + 应期窗口 + 验证清单」。
+     但两类文本必须可见——① 未起卦/未选用神的引导语，② 未定用神的告警。
+     故展开时打 data-auto 标记，等真实判语落地（renderAnalysis 末尾）再收起，
+     用户自己点开的（无标记）不动。 */
+  function openConclFold() {
+    const f = $('#conclFold');
+    if (!f) return;
+    f.open = true;
+    f.dataset.auto = '1';
+  }
+
   function renderAnalysis() {
     const target = $('#useSelect').value;
     const list = $('#conclList');
@@ -665,6 +677,7 @@
 
     if (!target || (target === '__custom__' && !customKw && !lastManualYong)) {
       // 空选 / 自定义但既无关键词可推、也未手动指定用神
+      openConclFold();   // 引导语不能被折叠藏起来
       list.innerHTML = '<li>选择所测之事，先观用神旺衰。通用次第：一观世爻旺衰，二观用神与世应，三审动爻生克，四定旬空月破与应期。</li>' +
         (target === '__custom__' ? '<li>自定义未能从描述中推定用神：请在上方「用神」下拉里直接指定一个六亲，' +
           '或用事由补写明确事类（如「求财」「考试」「官司」「下雨」），或改选上方对应类别。</li>' : '');
@@ -676,6 +689,7 @@
       return;
     }
     if (!pan) {
+      openConclFold();
       list.innerHTML = '<li>先完成起卦，再选所测之事。</li>';
       vBox.hidden = true; lastBullets = []; lastAnalysis = null;
       renderYingqi(null);
@@ -721,6 +735,10 @@
     }
     lastBullets = res.bullets;
     lastAnalysis = res;
+    // 真实判语已落地：若折叠是「引导语/告警」自动展开的（data-auto），此处收起；
+    // 用户自己点开的不带标记，保持原状。
+    const cfold = $('#conclFold');
+    if (cfold && cfold.dataset.auto === '1') { cfold.open = false; delete cfold.dataset.auto; }
     // P2-FE-3（2026-11-03）：bullets 入 innerHTML 前过 esc——全仓纪律
     // 「外部文本进 DOM 前先转义」。已核实当前不可利用（topic 从不回显、
     // customKw 为固定表键），但分享还原路径会把 d.question 灌进同一条链，
@@ -1522,33 +1540,50 @@
 
   // 断后事实审计：把断语里显式写出的盘面断言与卦盘对撞，只提示冲突，不改断语、不评吉凶。
   // 流式输出没有回检时，「三爻为妻财」写错也照样通顺，故此处补一道确定性对照。
+  // 2026-12-31 信息分层：整块折叠（明细默认收起），**有硬冲突时自动展开**——
+  // 折叠是降噪，不能把「断语与卦盘不符」这种该被看见的告警一起藏起来。
   function auditHTML(reply) {
     if (!HAS_ABSORB || !pan) return '';
-    let out = '';
+    const blocks = [];
     // 一、盘面事实对撞（六亲 / 世应 / 卦名 / 动爻写没写反）
     try {
       const r = C.auditFactClaims(reply, pan);
       if (r && !r.accepted) {
-        out += '<div class="ai-block warn" style="margin-top:8px;font-size:13px;line-height:1.7">⚠ ' +
-          esc(C.auditText(r)) + '</div>';
+        blocks.push({
+          hard: true,
+          html: '<div class="ai-block warn" style="font-size:13px;line-height:1.7">⚠ ' +
+            esc(C.auditText(r)) + '</div>'
+        });
       }
     } catch (e) { /* 审计自身出错不得影响断语展示 */ }
 
     // 二、推理一致性审查（真空/动空混淆、暗动写成日破、取错用神、漏审结构）
     // 第三参传 pan：A2「无中生有」类须按全盘六爻重算——analyze 只判用神一线，
     // 断语谈其他爻的旬空/月破/日冲完全合法，只看 judgments 会误报。
-    if (!HAS_COVER) return out;
-    try {
-      const cv = C.auditCoverage(reply, lastAnalysis, pan);
-      const txt = C.coverageText(cv);
-      if (!txt) return out;
-      // 概念误置是硬告警，纯遗漏只作普通提示——两者视觉上必须分清，
-      // 否则用户会把「提醒」当「错误」，真告警反而被无视。
-      out += '<div class="' + (cv.accepted ? 'verdict' : 'ai-block warn') +
-        '" style="margin-top:8px;font-size:13px;line-height:1.7">' +
-        (cv.accepted ? '· ' : '⚠ ') + esc(txt) + '</div>';
-    } catch (e) { /* 同上 */ }
-    return out;
+    if (HAS_COVER) {
+      try {
+        const cv = C.auditCoverage(reply, lastAnalysis, pan);
+        const txt = C.coverageText(cv);
+        if (txt) {
+          // 概念误置是硬告警，纯遗漏只作普通提示——两者视觉上必须分清，
+          // 否则用户会把「提醒」当「错误」，真告警反而被无视。
+          blocks.push({
+            hard: !cv.accepted,
+            html: '<div class="' + (cv.accepted ? 'verdict' : 'ai-block warn') +
+              '" style="font-size:13px;line-height:1.7">' +
+              (cv.accepted ? '· ' : '⚠ ') + esc(txt) + '</div>'
+          });
+        }
+      } catch (e) { /* 同上 */ }
+    }
+    if (!blocks.length) return '';
+    const hard = blocks.some(function (b) { return b.hard; });
+    return '<details class="fold"' + (hard ? ' open' : '') + '>' +
+      '<summary>盘面审计（自动对撞）' +
+      (hard ? ' · <span class="warn">发现与卦盘不符处，已展开</span>' : ' · 未见硬冲突') +
+      '</summary>' +
+      blocks.map(function (b) { return b.html; }).join('') +
+      '</details>';
   }
 
   // 结构化结论行解析：模型按提示词末尾输出「结论/应期/用神」三行。
@@ -1623,7 +1658,7 @@
       items.push('用神：' + y.type + ' ' + y.line.lq + y.line.zhi + ' 在' + LINE_NAMES[y.line.pos] +
         '，' + y.wang + (y.line.moving ? '，发动' : '，安静') + (y.line.isFu ? '，伏神' : ''));
     }
-    items.push('结果：事之成败、应期是否按时——事后在「卦例库」回填，样本够了才能统计命中率');
+    items.push('结果：事之成败、应期是否按时——事后在「卦例库」回填（可选 · 只作自查记录，不构成预测效力证据）');
     return '<div class="verdict" style="margin-top:8px;font-size:13px;line-height:1.8">' +
       '<b>验证清单</b><ol style="margin:6px 0 0 18px;padding:0">' +
       items.map(function (t) { return '<li>' + esc(t) + '</li>'; }).join('') +
@@ -2249,6 +2284,8 @@
           '未定用神时盘面不带旺衰粗判／应期窗口／引擎判定，模型会各自取用神，两份断语必然互相矛盾。';
         const first = box.firstElementChild;
         const dup = !!first && first.className === 'warn' && first.textContent === warnTxt;
+        // 判语区已折叠：这条告警必须让人看见，故展开（见 openConclFold 注释）
+        openConclFold();
         if (!dup) box.insertAdjacentHTML('afterbegin', '<li class="warn">' + warnTxt + '</li>');
       }
       const sel = $('#useSelect');
@@ -2683,7 +2720,7 @@
     }
     if (hasBaseline === false) {
       tip.hidden = false;
-      tip.textContent = '已入卦例库，但本卦没有判据快照（未选「所测之事」）→ 无应期窗口 → 不会派生回访任务，事后也不进命中率统计。选好事类后重新存入即可补上。';
+      tip.textContent = '已入卦例库，但本卦没有判据快照（未选「所测之事」）→ 无应期窗口 → 不会派生回访任务，事后也不进回执统计（该统计仅供自查）。选好事类后重新存入即可补上。';
       return;
     }
     tip.hidden = true; tip.textContent = '';
@@ -2901,17 +2938,25 @@
       '</div>' +
       '<div class="muted" style="margin-top:4px;font-size:12px">置信度只表示盘面要素的自洽程度，不是命中概率。对照仅为决策留痕，不做对错判定。</div></div>';
   }
-  // 命中率汇总：按「应验窗口」分桶报，**绝不混池**。
+  // 样本回执汇总（原「命中率统计」）：按「应验窗口」分桶报，**绝不混池**。
   // 每桶内部：事之成败（成/部分/败，判定明确者为分母）＋ 应期验证（按时/未按时）。
   // unclear / pending 属「尚无定论」，不进任何分母；未标窗口的样本单列，不计入桶。
+  //
+  // 2026-12-31 叙事降级：产品口径是「决疑与意义建构」，不承诺预测准确率
+  // （见 docs/PARKED.md 入口 A）。故本块：
+  //   ① 标题与文案不再出现「命中率/准确率」，改称「样本回执 · 实验性 · 仅供自查」；
+  //   ② 默认折叠（<details>），不再是卦例库首屏的强引导；
+  //   ③ 明确写出「忠实计数，不构成预测效力证据」，避免用户把比率读成准确率。
   function renderLibStats(recs) {
     const box = $('#libStats');
     if (!box) return;
+    if (!recs.length) { box.innerHTML = ''; return; }
     const filled = recs.map(function (r) { return parseOutcome(r.outcome); }).filter(Boolean);
     if (!filled.length) {
-      box.innerHTML = recs.length
-        ? '<div class="muted">尚无结果回执。点开卦例详情可回填「事之成败 / 应期是否按时应验 / 应验窗口」，攒够样本后可估命中率。</div>'
-        : '';
+      box.innerHTML = '<details class="fold"><summary>样本回执 · 已回填 0 / ' + recs.length +
+        ' 例（实验性 · 仅供自查）</summary>' +
+        '<div class="muted" style="margin-top:6px">尚无结果回执。展开任一卦例可回填「事之成败 / 应期是否按时应验 / 应验窗口」——' +
+        '回填是可选的，只作你自己的决策留痕，不作为命中率或预测效力的证据。</div></details>';
       return;
     }
     const pct = function (a, b) { return b ? '（' + Math.round(a * 100 / b) + '%）' : ''; };
@@ -2936,14 +2981,15 @@
     });
     const noWin = filled.filter(function (o) { return !pick(OC_WINDOW, o.window); });
 
-    box.innerHTML = '<div class="verdict" style="padding:10px 14px"><b>命中率统计（按应验窗口分桶）</b>　已回填 ' +
-      filled.length + ' / ' + recs.length + ' 例' +
+    box.innerHTML = '<details class="fold"><summary>样本回执 · 已回填 ' + filled.length + ' / ' + recs.length +
+      ' 例（实验性 · 仅供自查）</summary>' +
+      '<div style="margin-top:6px">' +
       (rows || '<div class="muted" style="margin-top:4px">尚未标注任何应验窗口。</div>') +
       (noWin.length
         ? '<div class="muted" style="margin-top:4px">未标应验窗口 ' + noWin.length + ' 例（不计入任何桶）：回执表单里选「应验窗口」后才会进分桶统计。</div>'
         : '') +
       '<div class="muted" style="margin-top:6px">分桶之间不可相加——3 日样本走日辰冲动／值日／出空，90 日样本走月建旺衰／填实／伏神，' +
-      '混成一个「准确率」既不反映短线也不反映长线。样本尚少时以上只是忠实计数，不构成预测效力的证据。</div></div>';
+      '混成一个单一比率既不反映短线也不反映长线。本块只是忠实计数，不构成预测效力或准确率的证据。</div></div></details>';
   }
 
   // ---------- 回访提醒（M18·任务⑦）：惰性回访，打开卦例库时拉取到期任务 ----------
@@ -3106,7 +3152,10 @@
       // 断语正文按渲染顺序入队，供下方 innerHTML 落地后逐条绑定复制按钮
       // （历史记录里每条「断」各一份，不分模型合并，免得复制串行）
       const copyQueue = [];
-      let colHTML = Object.keys(msgs).map(function (m) {
+      // 排除收缩标记键：messages 超 100 KB 时服务端 jsonWithin 会丢掉放不下的整键
+      // 并加 `_truncated: true`（records.js），旧版把它当成一个模型列渲染出来——
+      // 列标题显示 `_truncated`、内容为空（2026-12-31 审计）。
+      let colHTML = Object.keys(msgs).filter(function (k) { return k !== '_truncated'; }).map(function (m) {
         const cfg = MODELS.filter(function (x) { return x.id === m; })[0] || { label: m, pv: '' };
         // 兼容两种结构：{模型: [消息...]}（旧）与 {模型: {history: [消息...]}}（现行 aiStates 格式）
         const arr = Array.isArray(msgs[m]) ? msgs[m] : ((msgs[m] && msgs[m].history) || []);
@@ -3129,17 +3178,25 @@
           (oc.updated_at ? '　（记于 ' + String(oc.updated_at).slice(0, 10) + '）' : '')
         : '尚未回填';
       // 判据对照（M17-A）：断卦时存的快照 vs 事后回填的事实，插在回执区上方；
-      // 无快照（旧行/解析失败/全空）时函数自身降级为一行 muted 说明
+      // 无快照（旧行/解析失败/全空）时函数自身降级为一行 muted 说明。
+      // 2026-12-31 信息分层：有快照时折进 <details>（明细默认收起），无快照时保留那行说明。
       const cmpHTML = baselineCmpHTML(r.baseline, oc);
+      const hasBl = !!parseBaseline(r.baseline);
       // 代际校验：在途期间用户已点开另一条，丢弃本次响应，不覆盖新详情
       if (myToken !== castToken) return;
       $('#libDetail').innerHTML = '<div class="ai-block"><b>' + esc(r.hex) + '</b>　<span class="muted">' +
         esc(r.datetime || '') + '　' + esc(r.pillars || '') + '</span>' +
         '<pre class="pan-text">' + esc(r.pan_text || '') + '</pre>' +
         '<div class="ai-cols">' + colHTML + '</div>' +
-        cmpHTML +
-        '<div class="oc-box"><b>结果回执</b>　<span class="muted" id="ocNow">' + esc(ocNow) + '</span>' +
-        '<div class="muted" style="margin-top:4px;font-size:12px">事后据实回填，供命中率统计；如实记录，败例同样宝贵。</div>' +
+        (hasBl
+          ? '<details class="fold"><summary>判据对照（断卦时快照 vs 事后事实）</summary>' + cmpHTML + '</details>'
+          : cmpHTML) +
+        // 2026-12-31 叙事降级：回执表单默认折叠、改称「可选 · 仅供自查」，
+        // 文案去掉「命中率」——回填是用户自己的留痕，不是产品的自证指标。
+        '<details class="fold"><summary>结果回执（可选 · 仅供自查）　<span class="muted" id="ocNow">' +
+        esc(ocNow) + '</span></summary>' +
+        '<div class="oc-box" style="margin-top:8px;padding:0;border:0;background:none">' +
+        '<div class="muted" style="font-size:12px">事后据实回填，只作你自己的决策留痕，不作为命中率或预测效力的证据；如实记录，败例同样宝贵。</div>' +
         '<div class="oc-row">' +
         '<select id="ocResult"><option value="">事之成败…</option><option value="success">事已成</option>' +
         '<option value="fail">事败</option><option value="partial">部分应验</option><option value="unclear">成败未明</option></select>' +
@@ -3151,7 +3208,7 @@
         '<input id="ocNote" maxlength="200" placeholder="备注（≤200 字，可留空）">' +
         '<button class="btn primary" id="btnOcSave">保存回执</button>' +
         (oc ? '<button class="btn ghost" id="btnOcClear">清除回执</button>' : '') +
-        '</div><div class="muted" id="ocMsg" style="margin-top:6px;font-size:12px"></div></div>' +
+        '</div><div class="muted" id="ocMsg" style="margin-top:6px;font-size:12px"></div></div></details>' +
         '</div>';
       // 每条「断」挂一个复制按钮：DOM 顺序与 copyQueue 顺序一致
       const aiNodes = $('#libDetail').querySelectorAll('.msg.ai');

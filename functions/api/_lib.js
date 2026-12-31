@@ -258,26 +258,43 @@ function memoryHit(name, ip, limit, windowMs, now) {
   return false;
 }
 
-// D1 实现：UPSERT + RETURNING 一次往返拿到自增后的计数。
-// 行到上限后 UPDATE 被 WHERE 跳过 → RETURNING 无行（first() 返回 null）→ 判定超限。
-async function dbHit(env, bucket, ip, w, limit) {
-  const row = await env.LIUYAO_DB.prepare(
-    'INSERT INTO rate_hits (bucket, ip, w, n) VALUES (?, ?, ?, 1) ' +
-    'ON CONFLICT(bucket, ip, w) DO UPDATE SET n = n + 1 WHERE n <= ? RETURNING n'
-  ).bind(bucket, ip, w, limit).first();
-  if (!row) return true;
-  const n = Number(row.n != null ? row.n : row['n']);
-  return !isFinite(n) || n > limit;
+// D1 实现：UPSERT + RETURNING。行到上限后 UPDATE 被 WHERE 跳过 → RETURNING 无行
+// → 判定该闸门超限。
+const RL_UPSERT_SQL = 'INSERT INTO rate_hits (bucket, ip, w, n) VALUES (?, ?, ?, 1) ' +
+  'ON CONFLICT(bucket, ip, w) DO UPDATE SET n = n + 1 WHERE n <= ? RETURNING n';
+
+// 所有闸门合并成**一次** batch 往返（2026-12-31 审计）。
+// 旧版四个闸门各自 await 一次 .first()：interpret 每个请求因此多付 3 次 D1 网络往返。
+// batch 在同一事务内顺序执行、返回数组与入参等序，判定顺序与旧版逐个 if 完全一致；
+// 任一语句失败整批回滚，由调用方整体退化为内存计数（绝不因限流设施故障而 5xx）。
+function memoryGates(gates, now) {
+  for (let i = 0; i < gates.length; i++) {
+    const g = gates[i];
+    if (memoryHit(g.bucket, g.ip, g.limit, g.windowMs, now)) return i;
+  }
+  return -1;
 }
 
-async function hitWindow(env, bucket, ip, limit, w, windowMs, now) {
-  if (!env || !env.LIUYAO_DB) return memoryHit(bucket, ip, limit, windowMs, now);
+// 返回首个超限闸门在 gates 中的下标；-1 表示全部放行。
+async function hitGates(env, gates, now) {
+  if (!gates.length) return -1;
+  if (!env || !env.LIUYAO_DB) return memoryGates(gates, now);
   try {
-    return await dbHit(env, bucket, ip, w, limit);
+    const rs = await env.LIUYAO_DB.batch(gates.map(function (g) {
+      return env.LIUYAO_DB.prepare(RL_UPSERT_SQL).bind(g.bucket, g.ip, g.w, g.limit);
+    }));
+    for (let i = 0; i < gates.length; i++) {
+      const r = rs && rs[i];
+      const row = r && r.results && r.results[0];
+      if (!row) return i;   // 到上限：RETURNING 空行
+      const n = Number(row.n != null ? row.n : row['n']);
+      if (!isFinite(n) || n > gates[i].limit) return i;
+    }
+    return -1;
   } catch (e) {
-    // 表缺失（尚未执行 schema.sql）/D1 抖动：退化为内存计数，绝不因限流设施故障而 5xx
+    // 表缺失（尚未执行 schema.sql）/D1 抖动：退化为内存计数
     console.warn('[liuyao] 限流计数落库失败，退化为内存计数:', e && e.message);
-    return memoryHit(bucket, ip, limit, windowMs, now);
+    return memoryGates(gates, now);
   }
 }
 
@@ -308,23 +325,31 @@ export async function rateLimitInfo(request, env, name, defLimit) {
   const dayW = Math.floor((now + RL_TZ_OFFSET_MS) / RL_DAY_MS);
   await maybeCleanup(env, now);
 
-  if (p.minute > 0 && await hitWindow(env, name, ip, p.minute, minuteW, RL_WINDOW_MS, now)) {
-    return { blocked: true, scope: 'ip_minute', retryAfter: retryAfterMinute(now) };
+  // 闸门顺序即判定优先级，与旧版逐个 if 的顺序一致：
+  // ① 单 IP 分钟 → ② 单 IP 自然日 → ③ 全站分钟 → ④ 全站自然日。
+  // 全站配额只走 D1（没有 D1 就没有跨 isolate 的共享口径），故无 D1 时不入列。
+  const gates = [];
+  if (p.minute > 0) {
+    gates.push({ bucket: name, ip: ip, limit: p.minute, w: minuteW,
+      windowMs: RL_WINDOW_MS, scope: 'ip_minute', retryAfter: retryAfterMinute(now) });
   }
-  if (p.day > 0 && await hitWindow(env, 'd:' + name + ':ip', ip, p.day, dayW, RL_DAY_MS, now)) {
-    return { blocked: true, scope: 'ip_day', retryAfter: retryAfterDay(now) };
+  if (p.day > 0) {
+    gates.push({ bucket: 'd:' + name + ':ip', ip: ip, limit: p.day, w: dayW,
+      windowMs: RL_DAY_MS, scope: 'ip_day', retryAfter: retryAfterDay(now) });
   }
-  // 全站配额只走 D1：没有 D1 就没有跨 isolate 的共享口径（本地/测试环境），
-  // 单 isolate 内存里的「全站计数」会随实例启动清零、还会把不同测试的请求混在一个桶里。
   if (env && env.LIUYAO_DB) {
-    if (p.globalMinute > 0 && await hitWindow(env, 'g:' + name, '*', p.globalMinute, minuteW, RL_WINDOW_MS, now)) {
-      return { blocked: true, scope: 'global_minute', retryAfter: retryAfterMinute(now) };
+    if (p.globalMinute > 0) {
+      gates.push({ bucket: 'g:' + name, ip: '*', limit: p.globalMinute, w: minuteW,
+        windowMs: RL_WINDOW_MS, scope: 'global_minute', retryAfter: retryAfterMinute(now) });
     }
-    if (p.globalDay > 0 && await hitWindow(env, 'd:g:' + name, '*', p.globalDay, dayW, RL_DAY_MS, now)) {
-      return { blocked: true, scope: 'global_day', retryAfter: retryAfterDay(now) };
+    if (p.globalDay > 0) {
+      gates.push({ bucket: 'd:g:' + name, ip: '*', limit: p.globalDay, w: dayW,
+        windowMs: RL_DAY_MS, scope: 'global_day', retryAfter: retryAfterDay(now) });
     }
   }
-  return { blocked: false };
+  const idx = await hitGates(env, gates, now);
+  if (idx < 0) return { blocked: false };
+  return { blocked: true, scope: gates[idx].scope, retryAfter: gates[idx].retryAfter };
 }
 
 export async function rateLimit(request, env, name, defLimit) {

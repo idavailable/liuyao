@@ -1547,3 +1547,64 @@ D1 UPSERT 带 `WHERE n <= ?`，行饱和后不再自增（防被刷时 D1 写放
 停火开关、models 限流、mkDb 桩模拟 rate_hits 饱和）；`test-db.mjs` 11→13（真实 SQLite 验证
 口令连错 21 次 429 且 `auth:code` 行 n=20）。**未部署**（Functions 与 app.js 有变更，
 部署后生效；无需数据库迁移，复用既有 `rate_hits` 表）。
+
+## 2026-12-31 · 叙事降级 + 信息分层 + 三处工程卫生
+
+**输入**：用户对「业务逻辑 / 断卦逻辑 / 代码结构 / 用户体验」做整体审计后拍板的三条——
+① 叙事降级（回执/统计不再充当产品自证指标）；② 首屏信息分层；③ 工程卫生三小件。
+审计基线：`npm run test:all` 全绿（guji 12148 / test-fn 445 / paipan 173 / drift 47），
+另用探针跑 2728 次随机盘 + 1900-01-01 / 2100-12-31 / 交节当日 + 畸形 analysis 输入，0 抛错。
+
+### 一、叙事降级：回执与统计从「自证指标」降为「可选留痕」
+
+背景：`baseline → readings → outcome` 这条闭环工程完整，但回填率实测 0，`PARKED.md` 已主动
+放弃「用样本证明准确」；界面却仍以「命中率统计」作卦例库首屏强引导，与 README §定位
+「不承诺预测准确率」两套叙事并存。收敛为界面跟随文档：
+
+- `app.js` `renderLibStats`：标题改「样本回执 · 已回填 n/N · 实验性 · 仅供自查」，
+  整块套 `<details>` **默认折叠**；文案删除全部「命中率/准确率」，改为
+  「本块只是忠实计数，不构成预测效力或准确率的证据」。
+- `app.js` `loadCast`：回执表单改「结果回执（可选 · 仅供自查）」并默认折叠，
+  当前回执状态（已回填/未回填）留在 summary 上，一眼可见；说明文字改
+  「只作你自己的决策留痕，不作为命中率或预测效力的证据」。
+- 验证清单末项、`showSaveTip` 的「无判据」态文案同步去掉「命中率」表述。
+- 分桶逻辑**一行未动**（3/7/30/90 日不可相加、unclear/pending 不进分母）——
+  降级的是叙事与入口权重，不是统计口径。
+
+### 二、首屏信息分层：结论在前，明细折叠
+
+- `index.html` 新增 `.fold` 折叠样式；`#conclList` 包进 `<details id="conclFold">`
+  （summary「判语明细（规则链逐条 · 点开查看）」）。
+- **折叠不得藏告警**：新增 `openConclFold()`——未起卦/未选用神的引导语与「未定用神」
+  告警出现时自动展开并打 `data-auto` 标记，真实判语落地后（`renderAnalysis` 末尾）
+  再收起；用户自己点开的不带标记，保持原状。
+- `auditHTML` 改为 `<details>`：**有硬冲突时带 `open` 自动展开**并在 summary 标红
+  「发现与卦盘不符处，已展开」；仅有遗漏提示时默认收起（summary 写「未见硬冲突」）。
+- `loadCast` 的判据对照：有 baseline 时折进 `<details>`，无 baseline 仍保留原一行说明。
+
+### 三、工程卫生三小件
+
+1. **`.npmrc` 固定官方源**：`npm ci` 在国内镜像下必失败（实测
+   `404 '@taoracle/najia@…npmmirror.com…'`，镜像未同步该包，而 npm 会把 lockfile 的
+   `resolved` 主机改写成当前 registry）；四个 devDep 都被测试真实 import，删不掉。
+   文件内写明原因，只影响 devDependencies，不进部署产物。
+2. **限流四闸门合并为一次 D1 batch**：`_lib.js` 删 `dbHit`/`hitWindow`，改
+   `hitGates()` 一次 `LIUYAO_DB.batch()`；判定顺序（IP 分钟 → IP 日 → 全站分钟 → 全站日）
+   与原四个串行 `if` 完全一致，任一语句失败整批回滚并退化为内存计数（仍不因限流设施
+   故障返 5xx）。每个 `interpret` 请求由此少 3 次 D1 网络往返。
+3. **`_truncated` 不再被当成模型列**：`messages` 超 100 KB 时 `jsonWithin` 会整键丢弃
+   并写 `_truncated: true`，旧版 `Object.keys(msgs)` 把它渲染成一列空内容、标题
+   `_truncated`；`loadCast` 现过滤该键。
+
+### 回归
+
+- `test-functions.mjs` 445→**446**：新增「限流四闸门合并为单次 batch（10 请求 → 10 次
+  batch，每次 4 条）」——回退成逐闸门 `.first()` 会让 `batchCalls` 归零而转红；
+  `mkDb`/`mkRateDb` 两个桩补 `batch()`，形状与真实 D1 一致（顺序执行、`{results:[row]}`、
+  超限时为空）。
+- `test-db.mjs` 11→**13**（含此前未计入的口令限速组），`makeD1` 补 `batch()`，
+  真实 SQLite 上跑通 batch 路径。
+- `node --check` 通过；`npm test` 全绿；`test:shake` 本机无浏览器未跑（CI 装 chromium 后覆盖）。
+- 资源戳：`app.js?v=20261215b → 20261231a`；core 未改动故不加戳。
+
+**未部署**：`public/` 与 `functions/` 均有变更，须 `wrangler pages deploy` 后生效。

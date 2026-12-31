@@ -174,6 +174,17 @@ function mkDb() {
         },
         all: async function () { return { results: state.rows }; }
       };
+    },
+    // D1 batch：限流四道闸门合并为一次往返（2026-12-31，_lib.js hitGates）。
+    // 真实 D1 的 batch 顺序执行并返回与入参等序的 [{results}]，此处按同一形状模拟；
+    // 单条语句到上限时 first() 返回 null → results 为空数组 → 上层判该闸门超限。
+    batch: async function (stmts) {
+      const out = [];
+      for (let i = 0; i < stmts.length; i++) {
+        const row = (stmts[i] && typeof stmts[i].first === 'function') ? await stmts[i].first() : null;
+        out.push({ results: row ? [row] : [] });
+      }
+      return out;
     }
   };
 }
@@ -2097,6 +2108,8 @@ eq('跨站被拒请求不消耗限流配额',
 const mkRateDb = function () {
   const rows = new Map();
   return {
+    batchCalls: 0,      // 2026-12-31：用于断言「四闸门一次 batch」而非每闸门一次往返
+    lastBatchSize: 0,
     prepare: function () {
       const st = { args: [], bind: function () { st.args = [].slice.call(arguments); return st; } };
       st.first = async function () {
@@ -2107,6 +2120,17 @@ const mkRateDb = function () {
       };
       st.run = async function () { return { meta: { changes: 0 } }; };
       return st;
+    },
+    // 同 mkDb：限流闸门走 batch 一次往返，形状与真实 D1 一致
+    batch: async function (stmts) {
+      this.batchCalls++;
+      this.lastBatchSize = stmts.length;
+      const out = [];
+      for (let i = 0; i < stmts.length; i++) {
+        const row = await stmts[i].first();
+        out.push({ results: row ? [row] : [] });
+      }
+      return out;
     }
   };
 };
@@ -2122,6 +2146,11 @@ eq('D1 计数：6 次放行、后续拒绝', [rlDb.slice(0, 6).filter(Boolean).l
 eq('D1 与内存计数互不干扰（不同 IP 另起一行）',
   await isRateLimited(new Request('https://x/', { headers: { 'CF-Connecting-IP': '203.0.113.91' } }),
     { LIUYAO_DB: rateDb, RATE_LIMIT_PER_MIN: '6' }), false);
+// 2026-12-31：四道闸门（IP 分钟/日 + 全站分钟/日）合并成一次 batch 往返。
+// 旧实现是每个闸门各 await 一次 .first() = 4 次 D1 网络往返；此处钉住「每次请求只 1 次
+// batch、且 batch 里含 4 条语句」，回退成逐闸门查询会让 batchCalls 归零而变红。
+eq('限流四闸门合并为单次 batch（10 请求 → 10 次 batch，每次 4 条）',
+  [rateDb.batchCalls, rateDb.lastBatchSize], [10, 4]);
 
 // ④c 多层反滥用：单 IP 日配额 / 全站分钟配额 / 全站日配额（防换 IP 代理池刷 token）
 const rlReq = function (ip) { return new Request('https://x/', { headers: { 'CF-Connecting-IP': ip } }); };

@@ -41,6 +41,15 @@ function makeD1(db) {
         all() { return { results: db.prepare(sql).all(...args) } }
       };
       return api;
+    },
+    // 限流四道闸门合并为一次 batch 往返（2026-12-31，_lib.js hitGates）。
+    // 与真实 D1 同形状：顺序执行、返回与入参等序的 [{results}]，
+    // RETURNING 无行（计数已到上限）即 results 为空。
+    batch(stmts) {
+      return stmts.map(function (s) {
+        const row = s.first();
+        return { results: row ? [row] : [] };
+      });
     }
   };
 }

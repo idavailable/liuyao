@@ -190,6 +190,13 @@
     margin-top: 26px; text-align: center; color: var(--ink-light);
     font-size: 12px; letter-spacing: 1px;
   }
+  /* 折叠块（2026-12-31 信息分层）：明细默认收起，首屏只留结论、应期与验证清单。
+     硬告警（断语与卦盘不符）会带 open 属性自动展开，不会因折叠被藏掉。 */
+  .fold { margin-top: 10px; padding: 8px 12px; background: #fffdf8; border: 1px solid var(--line); border-radius: 8px; }
+  .fold > summary { cursor: pointer; font-size: 13px; color: var(--ink-light); letter-spacing: .5px; list-style-position: inside; }
+  .fold > summary:hover { color: var(--gold); }
+  .fold[open] > summary { margin-bottom: 6px; padding-bottom: 4px; border-bottom: 1px dashed #e8dcbf; }
+  .fold li { margin-left: 18px; }
   /* AI 断卦 / 进阶探讨 */
   .ai-block { background: #faf5e9; border: 1px solid #e8dcbf; border-radius: 8px; padding: 14px 16px; font-size: 15px; }
   .ai-block.warn { color: var(--cinnabar); border-color: var(--cinnabar); }
@@ -384,10 +391,15 @@
     </select>
     <div id="senseBox" hidden></div>
     <div id="shapeBox" hidden style="margin-top:12px"></div>
-    <ul class="concl" id="conclList"></ul>
     <div class="verdict" id="verdictBox" hidden></div>
     <div class="verdict" id="yingqiBox" hidden></div>
     <p class="muted" style="margin-top:12px">以上为旺衰硬规则的粗判。动爻组合、用神取舍、应期推断皆需通盘细审——可将排盘文本复制予 AI 或明师参断。</p>
+    <!-- 判语明细折叠：首屏先给「粗判 + 应期」结论，逐条判语点开再看。
+         无可用用神/未起卦时的引导语由 app.js 自动展开（open + data-auto），不会被藏起来。 -->
+    <details class="fold" id="conclFold">
+      <summary>判语明细（规则链逐条 · 点开查看）</summary>
+      <ul class="concl" id="conclList"></ul>
+    </details>
   </section>
 
   <!-- AI 断卦 -->
@@ -445,7 +457,7 @@
 <script src="core/coverage-audit.js?v=20261126a"></script>
 <script src="core/yingqi-window.js?v=20261126a"></script>
 <script src="core/share.js?v=20261126a"></script>
-<script src="app.js?v=20261215b"></script>
+<script src="app.js?v=20261231a"></script>
 <script src="bgm.js?v=20261126a"></script>
 </body>
 </html>
