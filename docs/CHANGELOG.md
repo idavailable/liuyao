@@ -1608,3 +1608,33 @@ D1 UPSERT 带 `WHERE n <= ?`，行饱和后不再自增（防被刷时 D1 写放
 - 资源戳：`app.js?v=20261215b → 20261231a`；core 未改动故不加戳。
 
 **未部署**：`public/` 与 `functions/` 均有变更，须 `wrangler pages deploy` 后生效。
+
+## 2027-01-01 · 外部审计三项收口（M1 口令 fail-open / M2 限流 fail-open / F1 localStorage 残留）
+
+**输入**：外部审计（基线 `3ae64e7`，报告见 `docs/audit-2027-01-01.md`）确认 2026-11-03
+审计 17 条 P1 全部修复后，新发现两项中危与一项低危，当轮收口。
+
+### M1：records 未配置口令时 fail-open → 可选硬开关 LIB_REQUIRE_CODE
+
+`records.js` 的 `requireCode` 包装层：设 `LIB_REQUIRE_CODE=1` 后，「LIB_CODE/ACCESS_CODE
+均未配置」从静默放行改为 `503 LIB_CODE_NOT_CONFIGURED`（读写删同口径）——secret 被误删/
+漏配与「全网可读写删」之间补上兜底。默认不设保持旧行为（本地/测试兼容）。
+
+### M2：限流 fail-open 双缺口 → AI fail-closed + 非 AI 端点全站闸
+
+`_lib.js`：① interpret/vote 在「D1 已绑定但闸门写失败」时默认 **fail-closed**
+（`503 RATE_LIMIT_DEGRADED` + `Retry-After: 30`）——旧版退化为内存计数，而本 zone
+isolate 几乎不复用等于没有限流，且 D1 写配额被恶意耗尽正是打开 AI 账单的攻击路径；
+`AI_RL_FAIL_OPEN=1` 可恢复旧行为。② `records`/`readings`/`models` 补全站分钟/日闸门
+（默认 240/6000、120/3000、120/2000，`<端点>_GLOBAL_PER_MIN` / `_GLOBAL_PER_DAY` 可覆盖），
+堵住「慢刷无鉴权端点耗尽 D1 写配额 → 击穿 AI 全站预算」的链式路径。
+
+### F1：vote.html 过期卦盘快照不再残留
+
+`ly.vote.cast`（含所测之事原文）判定 30 分钟过期后顺手 `removeItem`——旧版只是不使用，
+数据在磁盘上永久残留。
+
+测试：`test-functions.mjs` 445→457（M1 五项 + M2 六项）；`npm run test:all` 全绿。
+文档：`wrangler.toml` 闸门段、`docs/DEPLOY-SECURITY.md` §四/§四b 同步
+（顺带订正 §四「限流是每 isolate 内存」的过时表述）。
+**未部署**：`functions/` 与 `public/vote.html` 有变更，须 `wrangler pages deploy` 后生效。

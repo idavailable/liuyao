@@ -168,12 +168,16 @@ const RL_TZ_OFFSET_MS = 8 * 3600 * 1000;   // 北京时间自然日边界
 
 // 各端点的默认预算。改默认值前先权衡：interpret 一次调用烧上游付费 token，
 // vote 一次三票 ≈ 17 neurons（Workers AI 免费额度 10k neurons/天 ≈ 500 轮）。
+// 2027-01-01（审计 M2）：records/readings/models 补全站分钟/日闸门——这三端点
+// 无口令且每次请求产生 rate_hits 写入，旧版无全站上帽时可被代理池慢刷耗尽 D1
+// 免费写配额（10 万/日），进而击穿 AI 端点的全站预算闸门（见 hitGates 的
+// fail-closed 注）。默认值按「总写放大 < 5 万/日」选取，正常用量远低于此。
 export const RATE_LIMIT_PROFILES = {
   interpret: { minute: 20, day: 120, globalMinute: 40, globalDay: 600 },
   vote:      { minute: 6,  day: 30,  globalMinute: 12, globalDay: 120 },
-  records:   { minute: 120, day: 3000 },
-  readings:  { minute: 60,  day: 1200 },
-  models:    { minute: 60,  day: 3000 }
+  records:   { minute: 120, day: 3000, globalMinute: 240, globalDay: 6000 },
+  readings:  { minute: 60,  day: 1200, globalMinute: 120, globalDay: 3000 },
+  models:    { minute: 60,  day: 3000, globalMinute: 120, globalDay: 2000 }
 };
 
 function rawEnv(env, key) {
@@ -218,8 +222,15 @@ function buildProfile(env, name, defLimit) {
     const prefix = String(name || '').toUpperCase().replace(/[^A-Z0-9]/g, '_');
     minute = numEnv(env, [prefix + '_RATE_PER_MIN'], minute);
     day = numEnv(env, [prefix + '_RATE_PER_DAY'], day);
+    globalMinute = numEnv(env, [prefix + '_GLOBAL_PER_MIN'], globalMinute);
+    globalDay = numEnv(env, [prefix + '_GLOBAL_PER_DAY'], globalDay);
   }
-  return { disabled: false, minute: minute, day: day, globalMinute: globalMinute, globalDay: globalDay };
+  // 2027-01-01（审计 M2）：AI 端点在「D1 已绑定但闸门写失败」时默认 fail-closed——
+  // 此时退化为内存计数等于没有限流（本 zone isolate 几乎不复用），而 D1 写配额
+  // 被恶意耗尽正是打开 AI 账单的攻击路径。设 AI_RL_FAIL_OPEN=1 可恢复旧行为。
+  const fov = String(rawEnv(env, 'AI_RL_FAIL_OPEN') || '').trim().toLowerCase();
+  const failClosed = isAi && !(fov === '1' || fov === 'true' || fov === 'on');
+  return { disabled: false, minute: minute, day: day, globalMinute: globalMinute, globalDay: globalDay, failClosed: failClosed };
 }
 
 function retryAfterMinute(now) {
@@ -266,7 +277,8 @@ const RL_UPSERT_SQL = 'INSERT INTO rate_hits (bucket, ip, w, n) VALUES (?, ?, ?,
 // 所有闸门合并成**一次** batch 往返（2026-12-31 审计）。
 // 旧版四个闸门各自 await 一次 .first()：interpret 每个请求因此多付 3 次 D1 网络往返。
 // batch 在同一事务内顺序执行、返回数组与入参等序，判定顺序与旧版逐个 if 完全一致；
-// 任一语句失败整批回滚，由调用方整体退化为内存计数（绝不因限流设施故障而 5xx）。
+// 任一语句失败整批回滚——默认退化为内存计数（不因限流设施故障而 5xx），
+// 但 AI 端点（failClosed）例外，见 catch 分支注。
 function memoryGates(gates, now) {
   for (let i = 0; i < gates.length; i++) {
     const g = gates[i];
@@ -275,8 +287,9 @@ function memoryGates(gates, now) {
   return -1;
 }
 
-// 返回首个超限闸门在 gates 中的下标；-1 表示全部放行。
-async function hitGates(env, gates, now) {
+// 返回首个超限闸门在 gates 中的下标；-1 表示全部放行；
+// -2 表示 D1 已绑定但闸门写失败且该端点 fail-closed（由 rateLimitInfo 映射为 503）。
+async function hitGates(env, gates, now, failClosed) {
   if (!gates.length) return -1;
   if (!env || !env.LIUYAO_DB) return memoryGates(gates, now);
   try {
@@ -292,7 +305,14 @@ async function hitGates(env, gates, now) {
     }
     return -1;
   } catch (e) {
-    // 表缺失（尚未执行 schema.sql）/D1 抖动：退化为内存计数
+    // 表缺失（尚未执行 schema.sql）/D1 抖动：退化为内存计数。
+    // 例外（2027-01-01 审计 M2）：AI 端点默认 fail-closed——D1 已绑定却写失败时，
+    // 退化为内存计数在本 zone 等于没有限流（isolate 几乎不复用），而 D1 写配额
+    // 被恶意耗尽正是打开 AI 账单的攻击路径；宁可短时 503 也不放开 AI 闸门。
+    if (failClosed && env && env.LIUYAO_DB) {
+      console.error('[liuyao] AI 端点限流落库失败，fail-closed 拒绝:', e && e.message);
+      return -2;
+    }
     console.warn('[liuyao] 限流计数落库失败，退化为内存计数:', e && e.message);
     return memoryGates(gates, now);
   }
@@ -347,7 +367,8 @@ export async function rateLimitInfo(request, env, name, defLimit) {
         windowMs: RL_DAY_MS, scope: 'global_day', retryAfter: retryAfterDay(now) });
     }
   }
-  const idx = await hitGates(env, gates, now);
+  const idx = await hitGates(env, gates, now, p.failClosed);
+  if (idx === -2) return { blocked: true, scope: 'rl_degraded', retryAfter: 30, degraded: true };
   if (idx < 0) return { blocked: false };
   return { blocked: true, scope: gates[idx].scope, retryAfter: gates[idx].retryAfter };
 }
@@ -358,6 +379,13 @@ export async function rateLimit(request, env, name, defLimit) {
 
 export function rateLimited(info) {
   const scope = info && info.scope;
+  // 限流设施自身故障（仅 AI 端点 fail-closed 时出现）：503 而非 429——
+  // 不是「你太快」，是「计数不可用、暂不提供烧 token 服务」
+  if (scope === 'rl_degraded') {
+    const res503 = json({ error: 'RATE_LIMIT_DEGRADED', message: '限流服务暂不可用，请稍后再试' }, 503);
+    res503.headers.set('Retry-After', String((info && info.retryAfter) || 30));
+    return res503;
+  }
   let message = '请求过于频繁，请稍后重试';
   if (scope === 'ip_day') message = '今日请求次数已达上限，请明天再试';
   else if (scope === 'global_day') message = '本站今日 AI 额度已用完，请明天再试';

@@ -83,7 +83,11 @@ curl -s -o /dev/null -w '%{http_code}\n' "$B/api/records"
 
 ## 四、Cloudflare 后台必做（CLI 不支持）
 
-代码侧的限流是**每 isolate 一份内存**，挡不住分布式重放。控制台补一条兜底规则：
+代码侧限流自 2026-11-09 起已**落 D1 跨 isolate 共享**（见 §六；本节旧文案
+「代码限流是每 isolate 一份内存」已按现状更正）。但 D1 仍是单点依赖：
+AI 端点在「D1 已绑定但闸门写失败」时默认 fail-closed（503，2027-01-01 起）；
+非 AI 端点退化为内存计数（本 zone isolate 几乎不复用，约等于没有）。
+控制台补一条边缘兜底规则——比 D1 计数更早拦截，也更省 D1 写配额：
 
 1. Security → WAF → Rate limiting rules → Create rule
 2. 表达式：`(http.request.uri.path in {"/api/interpret" "/api/vote"})`
@@ -92,6 +96,17 @@ curl -s -o /dev/null -w '%{http_code}\n' "$B/api/records"
 
 另建议：SSL/TLS → Edge Certificates 确认 **Always Use HTTPS** 与 **HSTS** 已开（本次代码只是补头，
 HSTS 一旦被浏览器记住就不可撤回，确认后再开）。
+
+## 四 b、2027-01-01 追加：口令与限流的两个新开关（审计 M1/M2）
+
+| 变量 | 默认 | 行为 |
+|---|---|---|
+| `LIB_REQUIRE_CODE` | 未设 | 设 `1` 后，「`LIB_CODE`/`ACCESS_CODE` 均未配置」时 `/api/records` 读写删一律 `503 LIB_CODE_NOT_CONFIGURED`（不再 fail-open）。建议生产直接设为 `1`：secret 被误删/漏配时卦例库不会门户大开 |
+| `AI_RL_FAIL_OPEN` | 未设 | 设 `1` 恢复旧行为：D1 闸门写失败时 interpret/vote 退化为内存计数。默认（不设）为 **fail-closed**：D1 已绑定却写失败 → `503 RATE_LIMIT_DEGRADED`（带 `Retry-After: 30`），宁可短时不可用也不放开 AI 账单闸门 |
+
+同时 `records` / `readings` / `models` 增加全站分钟/日闸门（默认 240/6000、120/3000、
+120/2000），堵住「慢刷无鉴权端点耗尽 D1 写配额 → 击穿 AI 预算闸门」的链式路径；
+可用 `<端点>_GLOBAL_PER_MIN` / `<端点>_GLOBAL_PER_DAY` 覆盖。
 
 ## 五、若凭据曾经外泄
 

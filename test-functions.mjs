@@ -19,7 +19,7 @@
  * 运行：npm run test:fn
  * ============================================================ */
 import { jsonWithin, safeEqual, onRequestGet, onRequestDelete, onRequestPost, sanitizeOutcome } from './functions/api/records.js';
-import { customProviders, gptModelList, isSafeModelId, isSafeProviderBase, json as libJson, rateLimited } from './functions/api/_lib.js';
+import { customProviders, gptModelList, isSafeModelId, isSafeProviderBase, json as libJson, rateLimited, rateLimitInfo } from './functions/api/_lib.js';
 import { onRequestGet as modelsGet } from './functions/api/models.js';
 import { onRequestPost as interpretPost, isRateLimited, __rlState, SYSTEM_PROMPT, deltaText, deltaReasoning } from './functions/api/interpret.js';
 import { onRequestGet as ogGet } from './functions/index.js';
@@ -211,6 +211,21 @@ eq('带口令读列表 → 200', (await get('', { 'X-Access-Code': 'k' })).statu
 eq('未配置任何口令时读列表保持开放（向后兼容）', (await get('', {}, { LIUYAO_DB: mkDb() })).status, 200);
 eq('读路径同样认 ACCESS_CODE（与写路径同源）',
   (await get('', { 'X-Access-Code': 'a' }, { LIUYAO_DB: mkDb(), ACCESS_CODE: 'a' })).status, 200);
+
+// M1（2027-01-01 审计）：LIB_REQUIRE_CODE=1 硬开关——未配置口令时卦例库不再 fail-open
+const reqCodeEnv = { LIUYAO_DB: mkDb(), LIB_REQUIRE_CODE: '1' };
+eq('M1 未配口令 + LIB_REQUIRE_CODE=1：读列表 → 503', (await get('', {}, reqCodeEnv)).status, 503);
+const reqCodeJson = await (await get('', {}, reqCodeEnv)).json();
+eq('M1 503 错误码 LIB_CODE_NOT_CONFIGURED', reqCodeJson.error, 'LIB_CODE_NOT_CONFIGURED');
+eq('M1 未配口令 + LIB_REQUIRE_CODE=1：写入 → 503',
+  (await onRequestPost({ request: new Request('https://x/api/records', {
+    method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ panText: '排盘', tosses: [], messages: [] })
+  }), env: reqCodeEnv })).status, 503);
+eq('M1 未配口令 + LIB_REQUIRE_CODE=1：删除 → 503',
+  (await onRequestDelete({ request: new Request('https://x/api/records?id=ok-1', { method: 'DELETE' }), env: reqCodeEnv })).status, 503);
+eq('M1 已配口令 + LIB_REQUIRE_CODE=1：正常放行',
+  (await get('', { 'X-Access-Code': 'k' }, { LIUYAO_DB: mkDb(), LIB_CODE: 'k', LIB_REQUIRE_CODE: '1' })).status, 200);
 
 // ---------- 列表分页（L2）：limit/offset 占位符 + hasMore ----------
 const dbPage = mkDb();
@@ -2200,6 +2215,38 @@ const modelsReq = function (ip) {
 };
 eq('models 第 1 次放行', (await modelsReq('203.0.113.130')).status, 200);
 eq('models 第 2 次超限 → 429', (await modelsReq('203.0.113.130')).status, 429);
+
+// ④f 全站闸门下沉到非 AI 端点（2027-01-01 审计 M2）：
+// models/records/readings 也带全站分钟/日预算，堵住「慢刷无鉴权端点耗尽 D1 写配额」的放大路径
+const modelsG = mkRateDb();
+const modelsGEnv = { LIUYAO_DB: modelsG, MODELS_GLOBAL_PER_MIN: '1' };
+const modelsGReq = function (ip) {
+  return modelsGet({ request: new Request('https://x/api/models', { headers: { 'CF-Connecting-IP': ip } }), env: modelsGEnv });
+};
+eq('models 全站分钟闸：首个 IP 放行', (await modelsGReq('203.0.113.230')).status, 200);
+eq('models 全站分钟闸：换 IP 仍被全站桶拦下', (await modelsGReq('203.0.113.231')).status, 429);
+
+// ④g AI 端点 fail-closed（2027-01-01 审计 M2）：D1 已绑定但闸门写失败时，
+// interpret/vote 宁可 503 也不退化放行；records/models/readings 保持 fail-open。
+// AI_RL_FAIL_OPEN=1 可显式恢复旧行为。
+const badDb = {
+  prepare: function () {
+    const st = { bind: function () { return st; } };
+    st.first = async function () { throw new Error('d1 down'); };
+    st.run = async function () { throw new Error('d1 down'); };
+    return st;
+  },
+  batch: async function () { throw new Error('d1 down'); }
+};
+const fcReq = function (ip) { return new Request('https://x/', { headers: { 'CF-Connecting-IP': ip } }); };
+const fcInfo = await rateLimitInfo(fcReq('203.0.113.240'), { LIUYAO_DB: badDb }, 'interpret', 20);
+eq('D1 写失败：AI 端点 fail-closed', [fcInfo.blocked, fcInfo.scope], [true, 'rl_degraded']);
+const fcRes = rateLimited(fcInfo);
+eq('fail-closed 映射为 503 且带 Retry-After', [fcRes.status, fcRes.headers.get('retry-after')], [503, '30']);
+eq('D1 写失败：非 AI 端点保持 fail-open',
+  (await rateLimitInfo(fcReq('203.0.113.241'), { LIUYAO_DB: badDb }, 'models', 10)).blocked, false);
+eq('AI_RL_FAIL_OPEN=1 恢复内存退化',
+  (await rateLimitInfo(fcReq('203.0.113.242'), { LIUYAO_DB: badDb, AI_RL_FAIL_OPEN: '1' }, 'interpret', 20)).blocked, false);
 
 // ⑤ 统一 json() 出口带 no-store / nosniff（旧版三份拷贝，加头只改一处）
 const hRes = libJson({ ok: true });

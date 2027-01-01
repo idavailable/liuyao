@@ -37,8 +37,22 @@ const PAGE_MAX_OFFSET = 100000;
 //
 // 失败计数（防口令爆破）已上移到 _lib.js 的 requireCode，与 interpret.js 共用同一实现与
 // 同一份计数表——两端点若各写一份，姿态迟早漂移（本次审计即指出 interpret 侧无计数）。
+//
+// 硬开关 LIB_REQUIRE_CODE（2027-01-01 审计 M1）：默认未配置口令时保持开放（向后兼容
+// 本地/测试环境）；设 LIB_REQUIRE_CODE=1 后，「LIB_CODE 与 ACCESS_CODE 均未配置」从
+// fail-open 改为 503 拒绝——secret 被误删/漏配与「全网可读写删」之间补上兜底。
+function libRequireCodeOn(env) {
+  const v = String((env && env.LIB_REQUIRE_CODE) || '').trim().toLowerCase();
+  return v === '1' || v === 'true' || v === 'on';
+}
+
 async function requireCode(request, env, message) {
-  return requireCodeGate(request, env.LIB_CODE || env.ACCESS_CODE, message, env);
+  const expected = env.LIB_CODE || env.ACCESS_CODE;
+  if (!expected && libRequireCodeOn(env)) {
+    return json({ error: 'LIB_CODE_NOT_CONFIGURED',
+      message: '卦例库口令未配置（LIB_REQUIRE_CODE 已启用，请先配置 LIB_CODE）' }, 503);
+  }
+  return requireCodeGate(request, expected, message, env);
 }
 
 async function checkAccess(request, env) { return requireCode(request, env, '需要访问口令'); }

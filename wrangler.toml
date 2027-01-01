@@ -49,9 +49,13 @@ binding = "AI"
 # 默认值（interpret / vote 为烧 token 端点，带全站配额）：
 #   interpret：单 IP 20/分、120/日；全站 40/分、600/日
 #   vote     ：单 IP  6/分、 30/日；全站 12/分、120/日（一轮 3 票 ≈ 17 neurons，免费 10k/日）
-#   records  ：单 IP 120/分、3000/日（只防刷库/拖库，不占 AI 预算）
-#   readings ：单 IP  60/分、1200/日
-#   models   ：单 IP  60/分、3000/日
+#   records  ：单 IP 120/分、3000/日；全站 240/分、6000/日（2027-01-01 起，下同）
+#   readings ：单 IP  60/分、1200/日；全站 120/分、3000/日
+#   models   ：单 IP  60/分、3000/日；全站 120/分、2000/日
+#   非 AI 端点全站闸用于堵住「慢刷耗尽 D1 写配额→击穿 AI 预算」的链式路径（审计 M2）。
+# AI 端点 fail-closed（2027-01-01 起）：D1 已绑定但闸门写失败时，interpret/vote
+#   返回 503 RATE_LIMIT_DEGRADED 而非退化为内存计数（内存计数在本 zone 等于没有限流）；
+#   设 AI_RL_FAIL_OPEN=1 恢复旧行为。
 # 可用环境变量覆盖（均可不设）；自然日按北京时间（UTC+8）切换：
 #   RATE_LIMIT_PER_MIN   旧开关：>0 覆盖 interpret 与 vote 的每分钟上限；
 #                        显式设 "0" → 关闭这两个端点的全部限流（仅本地压测/排障用）。
@@ -59,9 +63,13 @@ binding = "AI"
 #   INTERPRET_RATE_PER_MIN / INTERPRET_RATE_PER_DAY
 #   INTERPRET_GLOBAL_PER_MIN / INTERPRET_GLOBAL_PER_DAY
 #   VOTE_RATE_PER_MIN / VOTE_RATE_PER_DAY / VOTE_GLOBAL_PER_MIN / VOTE_GLOBAL_PER_DAY
-#   RECORDS_RATE_PER_MIN / RECORDS_RATE_PER_DAY（READINGS_ / MODELS_ 同理）
+#   RECORDS_RATE_PER_MIN / RECORDS_RATE_PER_DAY（READINGS_ / MODELS_ 同理；
+#   RECORDS_/READINGS_/MODELS_GLOBAL_PER_MIN / _GLOBAL_PER_DAY 同理）
 #   AI_KILL_SWITCH       设 "1" 时 /api/interpret 与 /api/vote 立即返回 503 AI_DISABLED
 #                        （不碰计数与上游，用于发现异常刷量时一键止血；改后需重新部署）。
+#   AI_RL_FAIL_OPEN      设 "1" 时 AI 端点限流 D1 故障退化为内存计数（旧行为）
+#   LIB_REQUIRE_CODE     设 "1" 时，LIB_CODE/ACCESS_CODE 均未配置 → /api/records
+#                        读写删一律 503（不再 fail-open，防 secret 漏配门户大开，审计 M1）
 # 变更理由：2026-09-28 曾按「不限流」撤销，但 2026-11 复核确认 /api/interpret 无口令、
 # 无来源校验、无体积上限兜底，/api/vote 一次请求即烧 3 次 Workers AI（10k neurons/日
 # ≈ 500 轮）——一条 curl 循环就能把当日额度清空，站点 AI 功能整体不可用。

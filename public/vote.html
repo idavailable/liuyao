@@ -387,7 +387,10 @@ function readCastSpec(){
     if(!raw) return null;
     const s = JSON.parse(raw);
     if(!s || typeof s.state !== 'string' || !s.state) return null;
-    if(!s.ts || (Date.now() - s.ts) > LIVE_MAX_AGE) return null;   // 旧盘不自动跑，免得白花配额
+    if(!s.ts || (Date.now() - s.ts) > LIVE_MAX_AGE){
+      localStorage.removeItem(LIVE_KEY);   // 过期即清：旧盘不自动跑，也不让所测之事在磁盘上残留（2027-01-01 审计 F1）
+      return null;
+    }
     return s;
   }catch(e){ return null; }
 }
